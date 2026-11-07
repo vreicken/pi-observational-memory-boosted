@@ -131,7 +131,8 @@ export function registerConsolidatorTools(pi: ExtensionAPI, memoryRoot: string):
 			if (!abs) return fail("path escapes .memory/");
 			if (!existsSync(abs)) return ok("(.memory/ is empty)");
 			const entries = readdirSync(abs).filter((n) => !n.startsWith("."));
-			return ok(entries.length > 0 ? entries.sort().join("\n") : "(empty)");
+			const sorted = entries.length > 0 ? entries.toSorted((a, b) => a.localeCompare(b)).join("\n") : "(empty)";
+			return ok(sorted);
 		},
 	});
 
