@@ -79,6 +79,24 @@ describe("launch argv + env", () => {
 		expect(env.OM_MEMORY_DIR).toBe(memoryRoot);
 	});
 
+	it("stamps the run's model tier for observer spawns only", () => {
+		const memoryRoot = "/proj/.memory/sess-1";
+		// Guards the spawn-side half of the cost-tier chain: the orchestrator announces the tier
+		// here and the worker's cost file reports it back (agent/cost.ts). Without this stamp the
+		// om.cost entry silently loses the tier even though dispatch chose one.
+		const savedTier = process.env.OM_TIER;
+		delete process.env.OM_TIER;
+		try {
+			expect(buildWorkerEnv("observer", { memoryRoot, runId: "r1", tier: "fallback" }).OM_TIER).toBe("fallback");
+			expect(buildWorkerEnv("observer", { memoryRoot, runId: "r1", tier: "primary" }).OM_TIER).toBe("primary");
+			// Consolidator spawns carry no tier — the model chain is an observer concern.
+			expect(buildWorkerEnv("consolidator", { memoryRoot, runId: "c1" })).not.toHaveProperty("OM_TIER");
+		} finally {
+			if (savedTier === undefined) delete process.env.OM_TIER;
+			else process.env.OM_TIER = savedTier;
+		}
+	});
+
 	it("resolves run paths under the session memory root's .runs", () => {
 		expect(posixOf(runsDir("/proj/.memory/sess-1"))).toBe("/proj/.memory/sess-1/.runs");
 	});

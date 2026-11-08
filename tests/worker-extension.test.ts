@@ -135,15 +135,20 @@ describe("worker extension role dispatch", () => {
 describe("trackWorkerCost", () => {
 	const roots: string[] = [];
 	let savedCostPath: string | undefined;
+	let savedTier: string | undefined;
 
 	beforeEach(() => {
 		savedCostPath = process.env.OM_COST_PATH;
 		delete process.env.OM_COST_PATH;
+		savedTier = process.env.OM_TIER;
+		delete process.env.OM_TIER;
 	});
 
 	afterEach(() => {
 		if (savedCostPath === undefined) delete process.env.OM_COST_PATH;
 		else process.env.OM_COST_PATH = savedCostPath;
+		if (savedTier === undefined) delete process.env.OM_TIER;
+		else process.env.OM_TIER = savedTier;
 		for (const root of roots) rmSync(root, { recursive: true, force: true });
 		roots.length = 0;
 	});
@@ -177,6 +182,33 @@ describe("trackWorkerCost", () => {
 
 		await handlerFor(harness, "agent_end")({}, {});
 		expect(readWorkerCost(costPath)).toEqual({ costUsd: 0.75 });
+	});
+
+	it("carries the run's model tier (OM_TIER) into the cost file", async () => {
+		// The worker-side half of the cost-tier chain: the orchestrator stamps OM_TIER at spawn
+		// (buildWorkerEnv) and this handoff is what puts the tier on the om.cost record. The
+		// master reads the tier back with readWorkerCost in recordWorkerCost.
+		const harness = makePi();
+		const costPath = join(tempRoot(), "r.cost.json");
+		process.env.OM_COST_PATH = costPath;
+		process.env.OM_TIER = "fallback";
+		trackWorkerCost(harness.pi);
+
+		await handlerFor(harness, "message_end")({ message: { role: "assistant", usage: { cost: { total: 0.5 } } } });
+		await handlerFor(harness, "agent_end")({}, {});
+		expect(readWorkerCost(costPath)).toEqual({ costUsd: 0.5, tier: "fallback" });
+	});
+
+	it("drops an unrecognised OM_TIER instead of stamping it", async () => {
+		const harness = makePi();
+		const costPath = join(tempRoot(), "r.cost.json");
+		process.env.OM_COST_PATH = costPath;
+		process.env.OM_TIER = "tier2";
+		trackWorkerCost(harness.pi);
+
+		await handlerFor(harness, "message_end")({ message: { role: "assistant", usage: { cost: { total: 0.25 } } } });
+		await handlerFor(harness, "agent_end")({}, {});
+		expect(readWorkerCost(costPath)).toEqual({ costUsd: 0.25 });
 	});
 
 	it("swallows a cost-write failure so telemetry never crashes the worker", async () => {
