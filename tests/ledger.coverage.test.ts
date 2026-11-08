@@ -88,6 +88,30 @@ describe("coveredPrefix — pending failure markers block the prefix", () => {
 		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-5", tipIndex: 4 });
 	});
 
+	it("ignores a pending marker whose coversUpToId does not resolve (it cannot block a region it cannot locate)", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			observationsPendingEntry("pending-ghost", { coversUpToId: "ghost", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			textCustomMessage("raw-2", "b"),
+			observationsRecordedEntry("om-2", { observations: obs("01"), coversUpToId: "raw-2" }),
+		];
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-2", tipIndex: 2 });
+	});
+
+	it("does not block on a pending marker at or behind the tip (already-covered region)", () => {
+		// pending-1's boundary is resolved by a recorded marker ending exactly there (the
+		// successful re-attempt), so once the tip reaches raw-1 the pending can block nothing.
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			observationsPendingEntry("pending-1", { coversUpToId: "raw-1", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			observationsRecordedEntry("om-1", { observations: obs("01"), coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "b"),
+			textCustomMessage("raw-3", "c"),
+			observationsRecordedEntry("om-3", { observations: obs("02"), coversUpToId: "raw-3" }),
+		];
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-3", tipIndex: 4 });
+	});
+
 	it("blocks positionally, not branch-order: a stale retry losing the race still blocks", () => {
 		// pending-6 committed AFTER recorded-7/8 (a late retry that failed again).
 		const branch = [
@@ -177,6 +201,23 @@ describe("coveredPrefix — coverage cliff", () => {
 			textCustomMessage("raw-4", "d"),
 		];
 		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-3", tipIndex: 3 });
+	});
+
+	it("advances over a pending strictly INSIDE its declared span (the cliff, not the recorded rule, does the work)", () => {
+		// The pending boundary sits strictly between the tip and the declaration. A recorded
+		// marker claiming the same span would be blocked; the cliff declares it resolved.
+		const prefix = [
+			textCustomMessage("raw-1", "a"),
+			observationsRecordedEntry("om-1", { observations: obs("01"), coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "b"),
+			observationsPendingEntry("pending-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			textCustomMessage("raw-3", "c"),
+			textCustomMessage("raw-4", "d"),
+		];
+		const asRecorded = [...prefix, observationsRecordedEntry("om-4", { observations: obs("02"), coversUpToId: "raw-4" })];
+		const asCliff = [...prefix, observationsCliffEntry("cliff-4", { coversUpToId: "raw-4" })];
+		expect(coveredPrefix(asRecorded)).toEqual({ tipId: "raw-1", tipIndex: 0 });
+		expect(coveredPrefix(asCliff)).toEqual({ tipId: "raw-4", tipIndex: 5 });
 	});
 
 	it("does not let pendings beyond the declared region ride along", () => {
