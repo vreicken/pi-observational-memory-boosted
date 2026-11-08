@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./coverage.js";
 export * from "./eviction.js";
 export * from "./fold.js";
 export * from "./progress.js";

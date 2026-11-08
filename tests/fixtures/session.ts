@@ -23,6 +23,8 @@ export type TestObservation = {
 
 export const OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
 export const OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
+export const OM_OBSERVATIONS_PENDING = "om.observations.pending";
+export const OM_OBSERVATIONS_CLIFF = "om.observations.cliff";
 export const OM_FOLDED = "om.folded";
 export const OM_COST = "om.cost";
 
@@ -162,6 +164,38 @@ export function observationsDroppedEntry(
 		parentId: null,
 		timestamp: DEFAULT_TIMESTAMP,
 		customType: OM_OBSERVATIONS_DROPPED,
+		data: args,
+		...overrides,
+	};
+}
+
+export function observationsPendingEntry(
+	id: string,
+	args: { coversUpToId: string; outcome: "failed" | "empty"; primaryAttempts: number; fallbackAttempts: number },
+	overrides: Partial<TestEntry> = {},
+): TestEntry {
+	return {
+		type: "custom",
+		id,
+		parentId: null,
+		timestamp: DEFAULT_TIMESTAMP,
+		customType: OM_OBSERVATIONS_PENDING,
+		data: args,
+		...overrides,
+	};
+}
+
+export function observationsCliffEntry(
+	id: string,
+	args: { coversUpToId: string } & Record<string, unknown>,
+	overrides: Partial<TestEntry> = {},
+): TestEntry {
+	return {
+		type: "custom",
+		id,
+		parentId: null,
+		timestamp: DEFAULT_TIMESTAMP,
+		customType: OM_OBSERVATIONS_CLIFF,
 		data: args,
 		...overrides,
 	};

@@ -21,6 +21,24 @@ export const OM_ENABLED = "om.enabled";
  * Summed across the WHOLE session (every branch), so spend never rolls back under /tree.
  */
 export const OM_COST = "om.cost";
+/**
+ * Durable failure/empty-attempt marker for an observation slice. Appended by the dispatch
+ * consumer (T2) when an observer run over a slice fails or returns zero observations;
+ * ONE attempt per boundary per tier (counters shared across outcomes — an empty pass
+ * consumes the same attempt slot as a hard failure). Blocks coveredPrefix — ALWAYS, for
+ * both outcomes: never-attempted (no marker) / attempted-and-failed ("failed") /
+ * attempted-and-empty ("empty") are three distinct durable states, and only the first one
+ * lets a later marker claim the boundary as covered. The latest pending marker per
+ * coversUpToId (branch order) is the authoritative attempt state (append-only supersession).
+ */
+export const OM_OBSERVATIONS_PENDING = "om.observations.pending";
+/**
+ * Coverage cliff (T1 anticipates the contract; T3 owns the fuller record shape). A cliff is
+ * the declaration that every pending marker within its declared region — from the
+ * covered-prefix tip through its coversUpToId — is resolved-with-accounting, so
+ * coveredPrefix extends past those pendings to the cliff's coversUpToId.
+ */
+export const OM_OBSERVATIONS_CLIFF = "om.observations.cliff";
 
 /**
  * One session-tree entry, as stored in the session JSONL.
@@ -59,6 +77,41 @@ export type ObservationsRecordedEntryData = {
 
 export type ObservationsDroppedEntryData = {
 	observationTimestamps: string[];
+	coversUpToId: string;
+};
+
+/** Outcome of an attempted observation slice — honest-accounting metadata on a pending marker.
+ * It does NOT branch the covered-prefix rule (all pending markers block); consumers like T3's
+ * cliff record and /om:status use it to tell "worker died / extraction failed" apart from
+ * "worked but found nothing".
+ */
+export type PendingOutcome = "failed" | "empty";
+/** Attempt tier — the two-tier observer chain walks primary (preferred) → fallback (session model). */
+export type PendingAttemptTier = "primary" | "fallback";
+
+/**
+ * Attempt pacing (agreed design): counts only, no wall clock — one attempt per boundary per
+ * tier, turn cadence is the backoff. Caps are enforced where stored (the builder + the
+ * pacing helper), never inferred from history. Exhausting both tiers (2 primary + 3 fallback
+ * on one boundary) is T3's cliff-declaration terminal condition.
+ */
+export const PRIMARY_ATTEMPT_CAP = 2;
+export const FALLBACK_ATTEMPT_CAP = 3;
+
+export type ObservationsPendingEntryData = {
+	/** Id of the attempted slice's LAST source entry (same anchor convention as recorded/dropped). */
+	coversUpToId: string;
+	outcome: PendingOutcome;
+	/** Per-tier attempt counters — non-negative ints, capped; SHARED across outcomes. */
+	primaryAttempts: number;
+	fallbackAttempts: number;
+};
+
+/**
+ * Minimal cliff entry — anchored on `coversUpToId` only; all further fields are pass-through
+ * data that T3's fuller record shape will own. coveredPrefix reads just the anchor.
+ */
+export type ObservationsCliffEntryData = {
 	coversUpToId: string;
 };
 
@@ -118,6 +171,27 @@ export function isObservationsDroppedData(value: unknown): value is Observations
 	return isNonEmptyStringArray(value.observationTimestamps) && isNonEmptyString(value.coversUpToId);
 }
 
+function isAttemptCount(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+export function isObservationsPendingData(value: unknown): value is ObservationsPendingEntryData {
+	if (!isPlainRecord(value)) return false;
+	if (!isNonEmptyString(value.coversUpToId)) return false;
+	if (value.outcome !== "failed" && value.outcome !== "empty") return false;
+	if (!isAttemptCount(value.primaryAttempts) || !isAttemptCount(value.fallbackAttempts)) return false;
+	// Caps enforced at validation too: a stored marker can never sit beyond its tier's cap.
+	return (
+		(value.primaryAttempts as number) <= PRIMARY_ATTEMPT_CAP && (value.fallbackAttempts as number) <= FALLBACK_ATTEMPT_CAP
+	);
+}
+
+export function isObservationsCliffData(value: unknown): value is ObservationsCliffEntryData {
+	// Minimal anchor only — every further field is T3-owned pass-through data.
+	if (!isPlainRecord(value)) return false;
+	return isNonEmptyString(value.coversUpToId);
+}
+
 export function isMemoryDetails(value: unknown): value is MemoryDetails {
 	if (!isPlainRecord(value)) return false;
 	return (
@@ -171,6 +245,22 @@ export function isObservationsDroppedEntry(entry: Entry): entry is Entry & {
 	return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_DROPPED && isObservationsDroppedData(entry.data);
 }
 
+export function isObservationsPendingEntry(entry: Entry): entry is Entry & {
+	type: "custom";
+	customType: typeof OM_OBSERVATIONS_PENDING;
+	data: ObservationsPendingEntryData;
+} {
+	return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_PENDING && isObservationsPendingData(entry.data);
+}
+
+export function isObservationsCliffEntry(entry: Entry): entry is Entry & {
+	type: "custom";
+	customType: typeof OM_OBSERVATIONS_CLIFF;
+	data: ObservationsCliffEntryData;
+} {
+	return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_CLIFF && isObservationsCliffData(entry.data);
+}
+
 export function buildObservationsRecordedData(
 	observations: Observation[],
 	coversUpToId: string,
@@ -185,4 +275,17 @@ export function buildObservationsDroppedData(
 ): ObservationsDroppedEntryData | undefined {
 	if (observationTimestamps.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
 	return { observationTimestamps, coversUpToId };
+}
+
+export function buildObservationsPendingData(
+	coversUpToId: string,
+	outcome: PendingOutcome,
+	primaryAttempts: number,
+	fallbackAttempts: number,
+): ObservationsPendingEntryData | undefined {
+	// Caps enforced in the stored state, not inferred from history: a builder that would
+	// produce a beyond-cap marker fails closed instead.
+	return isObservationsPendingData({ coversUpToId, outcome, primaryAttempts, fallbackAttempts })
+		? { coversUpToId, outcome, primaryAttempts, fallbackAttempts }
+		: undefined;
 }
