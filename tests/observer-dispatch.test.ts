@@ -302,6 +302,53 @@ describe("covered-prefix dispatch watermark (T2 core)", () => {
 		// to reach tier 2.
 		expect(env.appended.filter((a) => (a.data as { coversUpToId?: string }).coversUpToId === "raw-1...")).toHaveLength(2);
 	});
+
+	it("two committed holes are both re-dispatched, anchored in order, and both survive the rollback", async () => {
+		// The multi-hole event order the implementation flagged for QA: two pendings from before
+		// this process, exact-equal caps. Each retry must truncate at ITS OWN boundary (never
+		// the later one) and the monotonic rollback must leave the marker below the EARLIER
+		// hole, so neither hole is stranded by the other's failure.
+		const branch: TestEntry[] = [
+			chunk("raw-1...", 400),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1..." }),
+			chunk("raw-2...", 40),
+			observationsPendingEntry("pending-2", { coversUpToId: "raw-2...", outcome: "failed", primaryAttempts: 0, fallbackAttempts: 0 }),
+			chunk("raw-3...", 40),
+			observationsPendingEntry("pending-3", { coversUpToId: "raw-3...", outcome: "failed", primaryAttempts: 0, fallbackAttempts: 0 }),
+			chunk("raw-4...", 40),
+		];
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		const env = makeEnv({ branch });
+		await env.runtime.whenObserversIdle();
+
+		// Event 1: both holes retried, in boundary order, each slice ending on its own boundary.
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		const promptOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv.at(-1));
+		expect(promptOf(0)).toContain("raw-2...".repeat(4));
+		expect(promptOf(0)).not.toContain("raw-3...".repeat(4));
+		expect(promptOf(1)).toContain("raw-3...".repeat(4));
+		expect(promptOf(1)).not.toContain("raw-4...".repeat(4));
+		// Both failures consumed a primary slot on their OWN boundary.
+		const pendings = env.appended.filter((a) => a.customType === "om.observations.pending").map((a) => a.data);
+		expect(pendings).toEqual([
+			{ coversUpToId: "raw-2...", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 },
+			{ coversUpToId: "raw-3...", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 },
+		]);
+		// The EARLIER hole's rollback wins and the later one never undoes it.
+		expect(env.runtime.dispatchedCoversUpToId).toBe("raw-1...");
+
+		// Event 2: both holes are still selectable (primary slots remain) — neither is stranded
+		// behind the other, and each retry still truncates at its own boundary.
+		vi.mocked(spawnWorker).mockClear();
+		evaluateObserverTriggers(env.pi, env.runtime, env.ctx as never);
+		await env.runtime.whenObserversIdle();
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		expect(promptOf(0)).toContain("raw-2...".repeat(4));
+		expect(promptOf(1)).toContain("raw-3...".repeat(4));
+		expect(vi.mocked(buildWorkerEnv).mock.calls.every((call) => (call[1] as { tier: string }).tier === "primary")).toBe(true);
+	});
 });
 
 describe("cost tier record (AC7)", () => {
