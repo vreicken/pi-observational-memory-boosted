@@ -108,6 +108,8 @@ export type ObserverLaunchEnv = {
 	/** Absolute `.memory/<sessionId>/` root — IPC files and the consolidator sandbox live here. */
 	memoryRoot: string;
 	runId: string;
+	/** Which observer chain tier this run uses; stamped so the run's cost record carries it. */
+	tier?: "primary" | "fallback";
 };
 
 /**
@@ -123,6 +125,8 @@ export function buildWorkerEnv(role: "observer" | "consolidator", opts: Observer
 		OM_RESULT_PATH: runResultPath(opts.memoryRoot, opts.runId),
 		// Per-run cost handoff: the worker extension writes pi's built-in usage.cost.total here.
 		OM_COST_PATH: runCostPath(opts.memoryRoot, opts.runId),
+		// The run's model tier, reported back inside the cost file (observer tiering only).
+		...(opts.tier ? { OM_TIER: opts.tier } : {}),
 		// Sandbox root for the consolidator's scoped file tools (design risk 6).
 		OM_MEMORY_DIR: opts.memoryRoot,
 	};

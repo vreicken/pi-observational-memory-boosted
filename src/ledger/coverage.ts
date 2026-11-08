@@ -21,6 +21,89 @@ export type CoveredPrefixTip = {
 	tipIndex: number;
 };
 
+/** A pending failure/empty marker that still blocks coverage, keyed to its branch boundary. */
+export type BlockingPending = {
+	/** Id of the attempted slice's last source entry (the dispatch boundary). */
+	coversUpToId: string;
+	/** Branch index of `coversUpToId` — strictly beyond the caller's watermark when returned. */
+	index: number;
+};
+
+/**
+ * Branch indexes of pending boundaries that are already resolved by positional supersession:
+ * a pending whose coversIndex is covered EXACTLY by some recorded marker anywhere on the
+ * branch (C == P) is resolved — the region IS covered now, regardless of walk order (a marker
+ * committed after the hole but before the late successful retry was never re-considerable in
+ * the single-pass walk). The exact-cover resolution is outcome-independent: "empty" attempts
+ * commit pending, never recorded, so a recorded marker at C == P always means success.
+ */
+function exactCoveredPendingBounds(branch: Entry[], idToIndex: Map<string, number>): Set<number> {
+	const recordedCovers = new Set<number>();
+	for (const entry of branch) {
+		if (!isObservationsRecordedEntry(entry)) continue;
+		const coversIndex = idToIndex.get(entry.data.coversUpToId);
+		if (coversIndex !== undefined) recordedCovers.add(coversIndex);
+	}
+
+	const resolved = new Set<number>();
+	for (const entry of branch) {
+		if (!isObservationsPendingEntry(entry)) continue;
+		const bound = idToIndex.get(entry.data.coversUpToId);
+		if (bound !== undefined && recordedCovers.has(bound)) resolved.add(bound);
+	}
+	return resolved;
+}
+
+/**
+ * The latest valid pending marker (append-only supersession — latest in branch order wins)
+ * for one dispatch boundary. `undefined` means never attempted (or only invalid markers):
+ * pre-spawn dispatch reads this to derive the tier (see dispatchTierFor), and the failure-
+ * bookkeeping path feeds it as `prev` into nextPendingAttempt.
+ */
+export function latestPendingAttemptFor(
+	branch: Entry[],
+	coversUpToId: string,
+): ObservationsPendingEntryData | undefined {
+	let latest: ObservationsPendingEntryData | undefined;
+	for (const entry of branch) {
+		if (isObservationsPendingEntry(entry) && entry.data.coversUpToId === coversUpToId) latest = entry.data;
+	}
+	return latest;
+}
+
+/**
+ * Tier bookkeeping decision for one boundary, from its latest pending marker's counters.
+ * Exhausting primary (2 attempts) moves the chain to the fallback tier (the session model,
+ * 3 attempts); exhausting both is the terminal condition — dispatch skips the boundary
+ * in-process and T3's cliff declares it durably.
+ */
+export function dispatchTierFor(pending: ObservationsPendingEntryData | undefined): "primary" | "fallback" | "terminal" {
+	if (!pending || pending.primaryAttempts < PRIMARY_ATTEMPT_CAP) return "primary";
+	if (pending.fallbackAttempts < FALLBACK_ATTEMPT_CAP) return "fallback";
+	return "terminal";
+}
+
+/**
+ * The earliest still-blocking pending boundary strictly beyond `afterIndex` — the dispatch
+ * re-dispatch anchor (T2): a failed chunk's region is truncated exactly at its failed
+ * boundary so a successful retry's recorded marker ends on it (C == P) and resolves it.
+ * Exact-cover-resolved pendings (see the pre-pass above) are not holes.
+ */
+export function earliestBlockingPendingBeyond(branch: Entry[], afterIndex: number): BlockingPending | undefined {
+	const idToIndex = entryIndexById(branch);
+	const resolved = exactCoveredPendingBounds(branch, idToIndex);
+
+	let earliest: BlockingPending | undefined;
+	for (const entry of branch) {
+		if (!isObservationsPendingEntry(entry)) continue;
+		const index = idToIndex.get(entry.data.coversUpToId);
+		if (index === undefined || index <= afterIndex) continue;
+		if (resolved.has(index)) continue;
+		if (!earliest || index < earliest.index) earliest = { coversUpToId: entry.data.coversUpToId, index };
+	}
+	return earliest;
+}
+
 /**
  * Pacing helper — the attempt builder behind durable failure markers. Returns the next
  * pending-marker state after committing one more attempt on `tier`, or undefined when that
@@ -74,7 +157,11 @@ export function nextPendingAttempt(
  *   a stale retry that lost its race (its pending marker appended after a later recorded
  *   marker) still blocks that recorded marker's span. The interval is open at C, so a
  *   successful re-attempt whose recorded marker covers exactly the failed boundary (C == P)
- *   supersedes the pending marker without any mutation — append-only ledger semantics.
+ *   supersedes the pending marker without any mutation — append-only ledger semantics. The
+ *   supersession is walk-order independent: a pending whose boundary is covered EXACTLY by
+ *   some recorded marker anywhere on the branch (C == P) does not block, even when the
+ *   marker landed after later ones (removes the walk-order under-claim where om-7/om-8
+ *   stayed blocked after a late appended retry resolved the hole between them).
  * - A cliff extends the tip to its coversIndex regardless of pendings within — the cliff IS
  *   the declaration that those regions are resolved-with-accounting. Pendings beyond the
  *   cliff's coversIndex (unresolved by the declaration) keep blocking later markers.
@@ -92,12 +179,15 @@ export function coveredPrefix(branch: Entry[]): CoveredPrefixTip {
 
 	// Pass 1 — collect every resolvable pending marker's boundary position. Blocking is
 	// positional over the whole branch (see the block rule above), not just over pendings
-	// already walked, so collect them all before any cover marker is evaluated.
+	// already walked, so collect them all before any cover marker is evaluated. Pendings
+	// resolved by exact cover (below) are excluded here: they no longer block anything.
+	const resolved = exactCoveredPendingBounds(branch, idToIndex);
 	const pendingBounds = new Set<number>();
 	for (const entry of branch) {
 		if (!isObservationsPendingEntry(entry)) continue;
 		const bound = idToIndex.get(entry.data.coversUpToId);
 		if (bound === undefined) continue; // unresolved ids ignored
+		if (resolved.has(bound)) continue; // resolved by exact cover anywhere on the branch
 		pendingBounds.add(bound);
 	}
 

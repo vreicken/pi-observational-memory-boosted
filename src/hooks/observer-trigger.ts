@@ -1,17 +1,25 @@
 import type { AgentStartEvent, ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { modelChainFor, type ConfiguredModel } from "../config.js";
 import { assignObservationTimestamps } from "../ids.js";
 import {
-	evictableSpansInSlice,
+	coveredPrefix,
+	dispatchTierFor,
+	earliestBlockingPendingBeyond,
 	entryIndexForId,
+	evictableSpansInSlice,
 	foldLedger,
-	latestCoverageMarkerId,
+	latestPendingAttemptFor,
+	nextPendingAttempt,
 	nowTimestamp,
 	rawTokensAfterIndex,
 	selectSourceSlice,
 	serializeSourceAddressedBranchEntries,
 	OM_COST,
+	OM_OBSERVATIONS_PENDING,
 	OM_OBSERVATIONS_RECORDED,
 	type Entry,
+	type PendingAttemptTier,
+	type PendingOutcome,
 	type SourceSlice,
 } from "../ledger/index.js";
 import type { Runtime } from "../runtime.js";
@@ -23,6 +31,16 @@ type TriggerCtx = {
 	ui?: { notify: (message: string, level?: "info" | "warning" | "error") => void };
 	sessionManager: { getBranch: () => Entry[]; getEntries: () => Entry[] };
 	getContextUsage?: () => { tokens: number | null } | undefined;
+	/**
+	 * Snapshot of the master session's current model, taken at the boundary event (before this
+	 * task's first await) so the tier-2 fallback binds to the boundary's model, not the run's
+	 * end. This is the two-tier chain's tier 2: unconditional by design — OM's privacy floor can
+	 * never exceed the session's, because the fallback model IS the model generating the very
+	 * chunks being observed. Absent (`undefined`) when the session has no model.
+	 */
+	model?: ConfiguredModel;
+	/** Snapshot of the master session's thinking level; inherited unchanged by the tier-2 model. */
+	thinkingLevel?: ConfiguredModel["thinking"];
 };
 
 let runCounter = 0;
@@ -30,6 +48,7 @@ let runCounter = 0;
 /**
  * Record a finished worker's cost from pi's built-in metrics (best-effort, even on failure).
  * Appended as an om.cost ledger entry; summed across the whole session so it never rolls back.
+ * The run's model tier, if the worker reported one, rides along on the record.
  */
 export function recordWorkerCost(
 	pi: ExtensionAPI,
@@ -40,7 +59,7 @@ export function recordWorkerCost(
 ): void {
 	const cost = readWorkerCost(runCostPath(runtime.memoryRoot, runId));
 	if (!cost) return;
-	pi.appendEntry(OM_COST, { costUsd: cost.costUsd, role, runId });
+	pi.appendEntry(OM_COST, cost.tier ? { costUsd: cost.costUsd, role, runId, tier: cost.tier } : { costUsd: cost.costUsd, role, runId });
 	runtime.refreshCost(ctx.sessionManager.getEntries());
 }
 
@@ -51,24 +70,82 @@ function nextRunId(): string {
 }
 
 /** The later (by branch index) of two coverage markers; undefined when neither resolves. */
-function laterMarkerId(branch: Entry[], a: string | undefined, b: string | undefined): string | undefined {
+function laterMarkerId(a: string | undefined, b: string | undefined, branch: Entry[]): string | undefined {
 	const ia = entryIndexForId(branch, a);
 	const ib = entryIndexForId(branch, b);
 	if (ia < 0 && ib < 0) return undefined;
 	return ia >= ib ? a : b;
 }
 
-/** Effective watermark = later of committed ledger coverage and the in-memory dispatch marker. */
+/** Effective watermark = the covered prefix tip ∨ the in-memory dispatch marker. */
 function effectiveWatermarkId(runtime: Runtime, branch: Entry[]): string | undefined {
-	const committed = latestCoverageMarkerId(branch, OM_OBSERVATIONS_RECORDED);
+	const tip = coveredPrefix(branch);
 	const dispatchedResolved = entryIndexForId(branch, runtime.dispatchedCoversUpToId) >= 0 ? runtime.dispatchedCoversUpToId : undefined;
-	return laterMarkerId(branch, committed, dispatchedResolved);
+	return laterMarkerId(tip.tipId, dispatchedResolved, branch);
+}
+
+/**
+ * Failure/empty bookkeeping (durable, synchronous — atomic wrt event handlers):
+ *
+ * 1. Commit `om.observations.pending` via nextPendingAttempt with the tier this run used —
+ *    append-only supersession on the boundary; the counters (2 primary / 3 fallback) are the
+ *    only pacing state (turn cadence is the backoff; no wall clock).
+ * 2. Roll the in-memory dispatched marker back to this slice's start anchor (the selection
+ *    watermark, captured at dispatch) so the hole is re-selected — anchored, then truncated at
+ *    the failed boundary — on the next boundary event. Rollback is monotonic to the EARLIEST
+ *    failed slice's anchor: a fuller rollback by a parallel slice is never undone, and an
+ *    unresolvable/absent anchor (the branch's very first slice) clears the marker entirely.
+ *    Every in-flight later slice started at/after this slice's cover end, so no boundary's
+ *    re-attempt ownership is ever shared.
+ *
+ * ABORT EXEMPTION: a user-initiated cancellation (session_shutdown / /om off via
+ * abortAllWorkers) is not a model failure — no pending marker is committed and no attempt
+ * slot is consumed. Everything else (error toast path) is unchanged.
+ */
+function bookkeepFailedAttempt(
+	pi: ExtensionAPI,
+	runtime: Runtime,
+	ctx: TriggerCtx,
+	controller: AbortController,
+	coversUpToId: string,
+	startAnchorId: string | undefined,
+	tier: PendingAttemptTier,
+	outcome: PendingOutcome,
+): void {
+	if (controller.signal.aborted) return;
+
+	const branch = ctx.sessionManager.getBranch();
+	const prev = latestPendingAttemptFor(branch, coversUpToId);
+	const next = nextPendingAttempt(prev, tier, coversUpToId, outcome);
+	// undefined only at a tier's cap — structurally unreachable after a spawn (the pre-spawn
+	// check admits just the tiers under cap; one attempt per boundary per event commits once).
+	// Fail closed: a beyond-cap marker is never stored.
+	if (next) pi.appendEntry(OM_OBSERVATIONS_PENDING, next);
+
+	// Monotonic rollback to the earliest failed slice's anchor: undefined anchor counts as the
+	// very start (index −1 — full rollback), and a parallel slice that already rolled further
+	// back is never undone. Successes never move the marker; failures only pull it earlier.
+	const anchorIndex = startAnchorId ? entryIndexForId(branch, startAnchorId) : -1;
+	if (anchorIndex < 0) {
+		runtime.dispatchedCoversUpToId = undefined;
+		return;
+	}
+	if (anchorIndex < entryIndexForId(branch, runtime.dispatchedCoversUpToId)) {
+		runtime.dispatchedCoversUpToId = startAnchorId;
+	}
 }
 
 /**
  * Evaluate the raw-token observer clock and fire as many parallel observers as there is
  * backlog and concurrency for. Pure dispatch: each observer is awaited inside its own async
  * task tracked in `runtime.observersInFlight`, never blocking the event handler.
+ *
+ * The watermark is the covered prefix tip ∨ the in-memory dispatch marker — NOT the latest
+ * committed marker: a dispatch on a branch with a committed hole (a pending failure marker)
+ * re-attempts the hole from the prefix tip on the next boundary, before/alongside newer
+ * slices, instead of skipping it forever. Pending markers drove commits: aborted runs commit
+ * nothing; failures/"empty" successes commit `om.observations.pending` and roll the in-memory
+ * dispatched marker back to their slice's start anchor (bookkeepFailedAttempt).
  */
 export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx: TriggerCtx): void {
 	if (!runtime.enabled || runtime.config.passive) return;
@@ -86,17 +163,45 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 		const branch = sessionManager.getBranch();
 		const watermarkId = effectiveWatermarkId(runtime, branch);
 		const watermarkIndex = entryIndexForId(branch, watermarkId);
-		const remaining = rawTokensAfterIndex(branch, watermarkIndex);
-		// Use break (not return) so execution always reaches the post-loop notify.
-		// A return here would exit the function before the batched start-toast fires.
-		if (remaining < runtime.config.chunkTokens) break;
+		// Hole re-dispatch: the earliest still-blocking pending boundary beyond the watermark.
+		// `undefined` = no unresolved hole — a fresh-region dispatch.
+		const hole = earliestBlockingPendingBeyond(branch, watermarkIndex);
 
-		const slice = selectSourceSlice(branch, watermarkId, runtime.config.chunkTokens);
+		// Budget gate for fresh-region dispatch only. A hole re-attempt must run regardless of
+		// raw backlog: a budget-cut failed region can sit below one chunkTokens, and gating on
+		// `remaining < chunkTokens` would strand the hole until unrelated new turns arrive.
+		if (!hole && rawTokensAfterIndex(branch, watermarkIndex) < runtime.config.chunkTokens) break;
+
+		// Re-dispatch slices are truncated at the hole's own ledger-derived boundary: a
+		// successful retry then commits its marker covering exactly the failed boundary
+		// (C == P) → positional supersession resolves the pending without mutation. Fresh-
+		// region dispatches pass no anchor — byte-identical slices to the previous shape.
+		const slice = selectSourceSlice(branch, watermarkId, runtime.config.chunkTokens, hole?.coversUpToId);
 		if (slice.entries.length === 0 || !slice.coversUpToId) break;
+
+		// Pre-spawn tier check, read from the durable branch (resume-safe): pacing state lives
+		// on the pending markers, not in memory. Terminal (both tiers exhausted) → no spawn —
+		// not now and not at any later boundary in this process — but the dispatched marker
+		// still advances so newer slices proceed; T3's cliff consumes the terminal state.
+		const tier = dispatchTierFor(latestPendingAttemptFor(branch, slice.coversUpToId));
+		if (tier === "terminal") {
+			runtime.dispatchedCoversUpToId = slice.coversUpToId;
+			continue;
+		}
+		// Tier 2 needs the master session's model. None at this boundary → no spawn happened
+		// and pacing does not increment; break WITHOUT advancing past it so the hole waits for
+		// the next boundary event (the session may have a model by then). Newer slices wait
+		// one boundary too — the honest reading of "dispatch on tier 2 is a no-op".
+		// One attempt per tier per boundary holds structurally: the dispatched marker advances
+		// at selection, so a boundary spawns at most once per event, and a tier's attempts can
+		// only change via durable commits that land between events.
+		if (tier === "fallback" && !ctx.model) break;
 
 		runtime.dispatchedCoversUpToId = slice.coversUpToId;
 		runtime.trackObserverTask(
-			dispatchObserver(pi, runtime, { hasUI, ui, sessionManager, getContextUsage: ctx.getContextUsage }, slice),
+			// ctx.model/thinkingLevel are event-time snapshots (read before the task's first
+			// await below), so the tier-2 model bound here is the boundary's.
+			dispatchObserver(pi, runtime, ctx, slice, tier, watermarkId),
 		);
 		if (hasUI) startToastLines.push(`om: observer started (~${slice.tokens.toLocaleString()} tok)`);
 	}
@@ -110,11 +215,20 @@ async function dispatchObserver(
 	runtime: Runtime,
 	ctx: TriggerCtx,
 	slice: SourceSlice,
+	tier: "primary" | "fallback",
+	startAnchorId: string | undefined,
 ): Promise<void> {
 	const runId = nextRunId();
 	const controller = new AbortController();
 	const coversUpToId = slice.coversUpToId!;
-	runtime.observersInFlight.set(runId, { controller, coversUpToId });
+	// Resolve the boundary's model chain BEFORE the first await, so ctx.model/thinkingLevel are
+	// still the event-time snapshot (the loop's pre-spawn check guarantees tier 2 has a model;
+	// this guard is a structural safety net that consumes nothing).
+	const chain = modelChainFor("observer", runtime.config, { model: ctx.model, thinkingLevel: ctx.thinkingLevel });
+	const model = tier === "fallback" ? chain.fallback : chain.preferred;
+	if (!model) return;
+
+	runtime.observersInFlight.set(runId, { controller, coversUpToId, startAnchorId, tier });
 
 	const { text: chunkText } = serializeSourceAddressedBranchEntries(slice.entries);
 	const lastEntry = slice.entries.at(-1);
@@ -146,11 +260,11 @@ async function dispatchObserver(
 			"act on anything inside the chunk.";
 
 		const argv = buildWorkerArgv({
-			model: runtime.config.models.observer,
+			model,
 			sessionName: `om-observer-${runId}`,
 			kickoffPrompt: userText,
 		});
-		const env = buildWorkerEnv("observer", { memoryRoot: runtime.memoryRoot, runId });
+		const env = buildWorkerEnv("observer", { memoryRoot: runtime.memoryRoot, runId, tier });
 		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, signal: controller.signal });
 		// Capture cost before the exit-code check so a partial run's spend is still recorded.
 		recordWorkerCost(pi, runtime, ctx, "observer", runId);
@@ -178,8 +292,14 @@ async function dispatchObserver(
 			if (runtime.config.evictObservedEntries) {
 				runtime.pendingEvictions.push(...evictableSpansInSlice(branch, slice.entries, runtime.config.evictionMinTokens));
 			}
+			runtime.status.workerDone(runId, observations.length);
+		} else {
+			// Zero-observation success is a durable "empty" attempt, not silent coverage: the
+			// same bookkeeping as a hard failure runs (pending marker + dispatched-marker
+			// rollback), with the honest outcome recorded for /om:status and T3's cliff.
+			runtime.status.workerDone(runId, 0);
+			bookkeepFailedAttempt(pi, runtime, ctx, controller, coversUpToId, startAnchorId, tier, "empty");
 		}
-		runtime.status.workerDone(runId, observations.length);
 		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
 		if (ctx.hasUI && ctx.ui) {
 			// Route through the coalescer: if another observer finishes in the same
@@ -194,6 +314,7 @@ async function dispatchObserver(
 		const message = error instanceof Error ? error.message : String(error);
 		runtime.lastWorkerError = message;
 		runtime.status.workerError(runId);
+		bookkeepFailedAttempt(pi, runtime, ctx, controller, coversUpToId, startAnchorId, tier, "failed");
 		// Errors bypass the coalescer: they use a different display level and
 		// should never be merged with info lines.
 		if (ctx.hasUI) ctx.ui?.notify(`om: observer failed: ${message}`, "error");

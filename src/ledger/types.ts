@@ -119,6 +119,8 @@ export type CostEntryData = {
 	costUsd: number;
 	role: "observer" | "consolidator";
 	runId: string;
+	/** Which tier of the observer model chain ran the run; absent on pre-existing entries. */
+	tier?: PendingAttemptTier;
 };
 
 /** Stamped into the compaction entry's `details` so a future visible projection can read it back. */
@@ -217,7 +219,16 @@ export function isCostEntry(entry: Entry): entry is Entry & {
 } {
 	if (entry.type !== "custom" || entry.customType !== OM_COST) return false;
 	const data = entry.data as Record<string, unknown> | undefined;
-	return !!data && typeof data.costUsd === "number" && Number.isFinite(data.costUsd as number) && (data.costUsd as number) >= 0;
+	// tier is optional validator-wise (absence stays valid for pre-existing entries); when
+	// present it must name a real attempt tier.
+	const tierValid = data?.tier === undefined || data.tier === "primary" || data.tier === "fallback";
+	return (
+		!!data &&
+		typeof data.costUsd === "number" &&
+		Number.isFinite(data.costUsd as number) &&
+		(data.costUsd as number) >= 0 &&
+		tierValid
+	);
 }
 
 /**

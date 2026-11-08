@@ -5,6 +5,9 @@ import {
 	PRIMARY_ATTEMPT_CAP,
 	buildObservationsPendingData,
 	coveredPrefix,
+	dispatchTierFor,
+	earliestBlockingPendingBeyond,
+	latestPendingAttemptFor,
 	nextPendingAttempt,
 	isObservationsCliffData,
 	isObservationsCliffEntry,
@@ -131,6 +134,46 @@ describe("coveredPrefix — pending failure markers block the prefix", () => {
 		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-5", tipIndex: 4 });
 	});
 
+	it("releases the walk-order under-claim: a late successful retry unblocks markers committed before it", () => {
+		// Same skeleton as the stale-retry shape above, but the late marker RESOLVES the hole
+		// (om-retry covers exactly the pending-6 boundary). om-7/om-8 were committed after the
+		// hole but before the retry; once the retry supersedes the pending, the prefix walks
+		// past them — they are no longer stranded.
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			textCustomMessage("raw-2", "b"),
+			textCustomMessage("raw-3", "c"),
+			textCustomMessage("raw-4", "d"),
+			textCustomMessage("raw-5", "e"),
+			observationsRecordedEntry("om-5", { observations: obs("01"), coversUpToId: "raw-5" }),
+			textCustomMessage("raw-6", "f"),
+			observationsPendingEntry("pending-6", { coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 1 }),
+			textCustomMessage("raw-7", "g"),
+			observationsRecordedEntry("om-7", { observations: obs("02"), coversUpToId: "raw-7" }),
+			textCustomMessage("raw-8", "h"),
+			observationsRecordedEntry("om-8", { observations: obs("03"), coversUpToId: "raw-8" }),
+			// Late successful retry appended after the later markers — latest in branch order.
+			observationsRecordedEntry("om-retry", { observations: obs("04"), coversUpToId: "raw-6" }),
+		];
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-8", tipIndex: 10 });
+	});
+
+	it("resolves an EMPTY pending by exact cover too (a recorded marker at C == P means the region is covered now)", () => {
+		// Empty attempts commit pending (never recorded), so a recorded marker ending exactly on
+		// that boundary is always a later successful run — outcome-independent resolution.
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			textCustomMessage("raw-2", "b"),
+			observationsRecordedEntry("om-2", { observations: obs("01"), coversUpToId: "raw-2" }),
+			textCustomMessage("raw-3", "c"),
+			observationsPendingEntry("pending-3", { coversUpToId: "raw-3", outcome: "empty", primaryAttempts: 1, fallbackAttempts: 0 }),
+			textCustomMessage("raw-4", "d"),
+			observationsRecordedEntry("om-4", { observations: obs("02"), coversUpToId: "raw-4" }),
+			observationsRecordedEntry("om-retry", { observations: obs("03"), coversUpToId: "raw-3" }),
+		];
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-4", tipIndex: 5 });
+	});
+
 	it("blocks when the hole sits at the tip (the failure is the last attempt)", () => {
 		const branch = [
 			textCustomMessage("raw-1", "a"),
@@ -245,6 +288,72 @@ describe("coveredPrefix — coverage cliff", () => {
 			observationsRecordedEntry("om-2", { observations: obs("01"), coversUpToId: "raw-2" }),
 		];
 		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-2", tipIndex: 2 });
+	});
+});
+
+describe("dispatchTierFor / latestPendingAttemptFor / earliestBlockingPendingBeyond — T2 dispatch helpers", () => {
+	const msg = (id: string) => textCustomMessage(id, "x");
+
+	it("dispatchTierFor walks primary → fallback → terminal off the counters", () => {
+		expect(dispatchTierFor(undefined)).toBe("primary");
+		expect(dispatchTierFor({ coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 0, fallbackAttempts: 0 })).toBe("primary");
+		expect(dispatchTierFor({ coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 })).toBe("primary");
+		expect(dispatchTierFor({ coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 0 })).toBe("fallback");
+		expect(dispatchTierFor({ coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 2 })).toBe("fallback");
+		expect(dispatchTierFor({ coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 })).toBe("terminal");
+	});
+
+	it("latestPendingAttemptFor returns the branch-latest valid marker per coversUpToId", () => {
+		const branch = [
+			msg("raw-1"),
+			observationsPendingEntry("pending-1a", { coversUpToId: "raw-1", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			observationsPendingEntry("pending-1b", { coversUpToId: "raw-1", outcome: "empty", primaryAttempts: 2, fallbackAttempts: 0 }),
+			msg("raw-2"),
+			observationsPendingEntry("pending-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 1 }),
+		];
+		expect(latestPendingAttemptFor(branch, "raw-1")).toEqual({
+			coversUpToId: "raw-1",
+			outcome: "empty",
+			primaryAttempts: 2,
+			fallbackAttempts: 0,
+		});
+		expect(latestPendingAttemptFor(branch, "raw-2")).toMatchObject({ outcome: "failed" });
+		// Never attempted: no attempt state.
+		expect(latestPendingAttemptFor(branch, "raw-3")).toBeUndefined();
+		expect(latestPendingAttemptFor([], "raw-1")).toBeUndefined();
+	});
+
+	it("earliestBlockingPendingBeyond finds the earliest unresolved hole, strictly beyond the watermark", () => {
+		const branch = [
+			msg("raw-1"),
+			msg("raw-2"),
+			observationsRecordedEntry("om-2", { observations: obs("01"), coversUpToId: "raw-2" }),
+			msg("raw-3"),
+			observationsPendingEntry("pending-3", { coversUpToId: "raw-3", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			msg("raw-4"),
+			observationsPendingEntry("pending-4", { coversUpToId: "raw-4", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+		];
+		expect(earliestBlockingPendingBeyond(branch, -1)).toEqual({ coversUpToId: "raw-3", index: 3 });
+		expect(earliestBlockingPendingBeyond(branch, 2)).toEqual({ coversUpToId: "raw-3", index: 3 });
+		// A boundary AT the watermark is not beyond it (already dispatched — in-flight or advanced past).
+		expect(earliestBlockingPendingBeyond(branch, 3)).toEqual({ coversUpToId: "raw-4", index: 5 });
+		// Nothing unresolved beyond → no hole.
+		expect(earliestBlockingPendingBeyond(branch, 5)).toBeUndefined();
+		expect(earliestBlockingPendingBeyond(branch, 100)).toBeUndefined();
+	});
+
+	it("earliestBlockingPendingBeyond excludes exactly-covered (resolved) pendings — same rule as coveredPrefix", () => {
+		const branch = [
+			msg("raw-1"),
+			msg("raw-2"),
+			observationsPendingEntry("pending-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			observationsRecordedEntry("om-retry", { observations: obs("01"), coversUpToId: "raw-2" }),
+			msg("raw-3"),
+			observationsPendingEntry("pending-3", { coversUpToId: "raw-3", outcome: "empty", primaryAttempts: 2, fallbackAttempts: 1 }),
+		];
+		// raw-2's pending is resolved by the retry's recorded marker (C == P); raw-3's is not.
+		expect(earliestBlockingPendingBeyond(branch, -1)).toEqual({ coversUpToId: "raw-3", index: 4 });
+		expect(earliestBlockingPendingBeyond(branch, 4)).toBeUndefined();
 	});
 });
 

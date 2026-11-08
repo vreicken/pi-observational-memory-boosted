@@ -40,6 +40,8 @@ export function runCostPath(root: string, runId: string): string {
 
 export type WorkerCostResult = {
 	costUsd: number;
+	/** Which observer model-chain tier ran; absent when unset (consolidator / older workers). */
+	tier?: "primary" | "fallback";
 };
 
 export function writeWorkerCost(path: string, cost: WorkerCostResult): void {
@@ -53,7 +55,10 @@ export function readWorkerCost(path: string): WorkerCostResult | undefined {
 		if (!raw || typeof raw !== "object") return undefined;
 		const cost = (raw as { costUsd?: unknown }).costUsd;
 		if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) return undefined;
-		return { costUsd: cost };
+		const rawTier = (raw as { tier?: unknown }).tier;
+		// A malformed tier is treated as absent rather than failing the whole read.
+		const tier = rawTier === "primary" || rawTier === "fallback" ? rawTier : undefined;
+		return tier ? { costUsd: cost, tier } : { costUsd: cost };
 	} catch {
 		return undefined;
 	}

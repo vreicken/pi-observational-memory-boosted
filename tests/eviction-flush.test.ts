@@ -412,7 +412,9 @@ describe("observer commit selects eviction candidates from the exact committed s
 
 		const { runtime, appended } = await dispatchAndWait(makeObserverEnv());
 
-		expect(appended).toHaveLength(0);
+		// The failure commits its durable pending marker (T2 bookkeeping) — never a coverage record.
+		expect(appended).toHaveLength(1);
+		expect(appended[0].customType).toBe("om.observations.pending");
 		expect(runtime.pendingEvictions).toHaveLength(0);
 	});
 
@@ -423,7 +425,11 @@ describe("observer commit selects eviction candidates from the exact committed s
 
 		const { runtime, appended } = await dispatchAndWait(makeObserverEnv());
 
-		expect(appended).toHaveLength(0);
+		// No coverage record and no eviction candidates — but the empty pass commits its durable
+		// pending marker with the honest "empty" outcome (T2 bookkeeping).
+		expect(appended).toHaveLength(1);
+		expect(appended[0].customType).toBe("om.observations.pending");
+		expect((appended[0].data as { outcome: string }).outcome).toBe("empty");
 		expect(runtime.pendingEvictions).toHaveLength(0);
 	});
 

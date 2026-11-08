@@ -169,9 +169,25 @@ export type SourceSlice = {
  * entry is a tool result, the slice keeps extending past the budget until it reaches an entry
  * that may legitimately start the next chunk — so tool calls and their results always stay in
  * the same chunk.
+ *
+ * `endAnchorId` (T2 hole re-dispatch, optional): when set and resolvable strictly beyond the
+ * start, the slice is truncated exactly at that entry (the first pending failure marker's
+ * boundary strictly beyond the tip). Within the anchor range neither the token budget nor the
+ * cut-point rule shortens the slice — the failed region is re-observed in ONE spawn (preserving
+ * one-attempt-per-tier accounting), however large the original tail-limited slice was. With no
+ * anchor the selection is byte-identical to the un-anchored shape.
  */
-export function selectSourceSlice(entries: Entry[], afterEntryId: string | undefined, chunkTokens: number): SourceSlice {
+export function selectSourceSlice(
+	entries: Entry[],
+	afterEntryId: string | undefined,
+	chunkTokens: number,
+	endAnchorId?: string,
+): SourceSlice {
 	const startIndex = afterEntryId ? entryIndexForId(entries, afterEntryId) : -1;
+	// The anchor binds only when it sits strictly beyond the start; otherwise (stale/foreign id)
+	// it is ignored and the un-anchored shape applies.
+	const anchorIndex = endAnchorId ? entryIndexForId(entries, endAnchorId) : -1;
+	const anchorBinds = anchorIndex > startIndex;
 	const slice: Entry[] = [];
 	let tokens = 0;
 	let coversUpToId: string | undefined;
@@ -180,6 +196,14 @@ export function selectSourceSlice(entries: Entry[], afterEntryId: string | undef
 		const entry = entries[i];
 		if (!isSourceEntry(entry)) continue;
 		const entryTokens = estimateEntryTokens(entry);
+		if (anchorBinds && i <= anchorIndex) {
+			// Inside the anchor range: include unconditionally — no budget cut, no cut-point break.
+			slice.push(entry);
+			tokens += entryTokens;
+			coversUpToId = entry.id;
+			if (i === anchorIndex) break; // truncated exactly at the failed boundary
+			continue;
+		}
 		// Break only when over budget AND `entry` could legitimately start the next chunk.
 		// If `entry` is a tool result, breaking here would orphan it from its tool call in the
 		// previous chunk, so keep extending instead.

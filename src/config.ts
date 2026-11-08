@@ -77,7 +77,7 @@ export const DEFAULTS: Config = {
 	evictionWindowTokens: 40_000,
 };
 
-const THINKING_LEVEL_VALUES: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+const THINKING_LEVEL_VALUES: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 const SETTINGS_KEY = "observational-memory";
 const PASSIVE_ENV = "PI_OM_PASSIVE";
@@ -179,4 +179,32 @@ export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): C
 			...projectConfig.models,
 		},
 	};
+}
+
+/**
+ * The runtime model chain for one worker role — the two-tier fallback shape (T2, owner decision
+ * 2026-11-07, unconditional by design):
+ *
+ * - Tier 1 (`preferred`): the configured model from settings — always present, config file shape
+ *   stays a single `ConfiguredModel` per role (the session tier is runtime-derived, never
+ *   configurable).
+ * - Tier 2 (`fallback`): the MASTER session's current model, mapped structurally
+ *   (`{ provider, id }` → `ConfiguredModel`) with the session's thinking level inherited as-is —
+ *   the session-wide user choice already governs it; no remapping. Unconditional because OM's
+ *   privacy floor can never exceed the session's — the fallback model IS the model generating
+ *   the very chunks being observed, so no new privacy tier is introduced.
+ *
+ * Pure: the caller snapshots the session model/thinking level at the boundary event and passes
+ * it in, so the chain is a value, not a live read.
+ */
+export function modelChainFor(
+	role: "observer" | "consolidator",
+	config: Config,
+	session: { model?: { provider: string; id: string }; thinkingLevel?: ModelThinkingLevel },
+): { preferred: ConfiguredModel; fallback: ConfiguredModel | undefined } {
+	const preferred = config.models[role];
+	if (!session.model) return { preferred, fallback: undefined };
+	const fallback: ConfiguredModel = { provider: session.model.provider, id: session.model.id };
+	if (session.thinkingLevel) fallback.thinking = session.thinkingLevel;
+	return { preferred, fallback };
 }

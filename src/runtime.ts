@@ -25,9 +25,16 @@ export class Runtime {
 	 * In-flight observer subprocesses, keyed by runId. `coversUpToId` is the source-entry id at
 	 * the END of the observer's chunk — it lets compaction decide whether the observer can affect
 	 * the rendered block (an observer whose chunk lands entirely in the verbatim tail is excluded
-	 * from the projection regardless, so compaction need not wait for it).
+	 * from the projection regardless, so compaction need not wait for it). The dispatch-side
+	 * fields (`startAnchorId`, `tier`) are the failure-bookkeeping state: on a non-abort failure
+	 * the in-memory dispatched marker rolls back to `startAnchorId` (the selection watermark, so
+	 * the hole is re-selected from the prefix tip on the next boundary) and the tier seen at
+	 * spawn is committed into the pending marker's counters.
 	 */
-	readonly observersInFlight = new Map<string, { controller: AbortController; coversUpToId: string }>();
+	readonly observersInFlight = new Map<
+		string,
+		{ controller: AbortController; coversUpToId: string; startAnchorId?: string; tier?: "primary" | "fallback" }
+	>();
 
 	/** In-flight observer async tasks, so compaction can wait for settled memory state (design R5). */
 	readonly observerTasks = new Set<Promise<void>>();

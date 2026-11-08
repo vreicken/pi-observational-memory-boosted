@@ -205,16 +205,16 @@ export function costEntry(
 	id: string,
 	costUsd: number,
 	role: "observer" | "consolidator" = "observer",
-	overrides: Partial<TestEntry> = {},
+	tier?: "primary" | "fallback" | string | null,
 ): TestEntry {
+	const base = { costUsd, role, runId: id };
 	return {
 		type: "custom",
 		id,
 		parentId: null,
 		timestamp: DEFAULT_TIMESTAMP,
 		customType: OM_COST,
-		data: { costUsd, role, runId: id },
-		...overrides,
+		data: tier === undefined ? base : { ...base, tier },
 	};
 }
 

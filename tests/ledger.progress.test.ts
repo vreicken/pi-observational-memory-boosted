@@ -179,4 +179,68 @@ describe("selectSourceSlice", () => {
 		expect(slice.entries).toEqual([]);
 		expect(slice.coversUpToId).toBeUndefined();
 	});
+
+	it("is byte-identical to the un-anchored shape when no anchor is passed (fresh-region dispatch)", () => {
+		const entries = [
+			textCustomMessage("raw-1", "a".repeat(40)),
+			textCustomMessage("raw-2", "b".repeat(40)),
+			textCustomMessage("raw-3", "c".repeat(40)),
+			textCustomMessage("raw-4", "d".repeat(40)),
+		];
+		expect(selectSourceSlice(entries, "raw-1", 25)).toEqual(selectSourceSlice(entries, "raw-1", 25, undefined));
+	});
+
+	it("truncates exactly at the end anchor even when the budget would extend further", () => {
+		const entries = [
+			textCustomMessage("raw-1", "a".repeat(40)),
+			textCustomMessage("raw-2", "b".repeat(40)),
+			textCustomMessage("raw-3", "c".repeat(40)),
+			textCustomMessage("raw-4", "d".repeat(40)),
+			textCustomMessage("raw-5", "e".repeat(40)),
+		];
+		// Anchor at raw-3: the slice stops there — the failed region is re-observed in ONE
+		// spawn, so the retry's committed marker covers exactly the failed boundary (C == P).
+		const slice = selectSourceSlice(entries, "raw-1", 15, "raw-3");
+		expect(slice.entries.map((e) => e.id)).toEqual(["raw-2", "raw-3"]);
+		expect(slice.coversUpToId).toBe("raw-3");
+	});
+
+	it("does not cut inside the anchor range — the budget and the cut-point rule yield to the anchor", () => {
+		const entries = [
+			textCustomMessage("raw-1", "a".repeat(40)),
+			assistantToolCallMessage("asst-2", { arguments: { cmd: "y".repeat(40) } }),
+			toolResultMessage("tr-2", "b".repeat(40)),
+			textCustomMessage("raw-2", "c".repeat(40)),
+		];
+		// Intermediate boundaries inside the anchor range are skipped over (tool call + result
+		// stay together with everything else up to the anchor); without the anchor the budget
+		// would cut before asst-2.
+		const anchored = selectSourceSlice(entries, "raw-1", 10, "tr-2");
+		expect(anchored.entries.map((e) => e.id)).toEqual(["asst-2", "tr-2"]);
+		expect(anchored.coversUpToId).toBe("tr-2");
+	});
+
+	it("ignores an anchor that does not resolve or sits at/before the start (stale/foreign)", () => {
+		const entries = [
+			textCustomMessage("raw-1", "a".repeat(40)),
+			textCustomMessage("raw-2", "b".repeat(40)),
+			textCustomMessage("raw-3", "c".repeat(40)),
+		];
+		expect(selectSourceSlice(entries, "raw-1", 15, "ghost")).toEqual(selectSourceSlice(entries, "raw-1", 15));
+		expect(selectSourceSlice(entries, "raw-2", 15, "raw-2")).toEqual(selectSourceSlice(entries, "raw-2", 15));
+		expect(selectSourceSlice(entries, "raw-2", 15, "raw-1")).toEqual(selectSourceSlice(entries, "raw-2", 15));
+	});
+
+	it("includes the whole anchor range past the budget when the failed region was tail-limited", () => {
+		const big = "z".repeat(400); // ~100 tokens — over any reasonable budget
+		const entries = [
+			textCustomMessage("raw-1", big),
+			textCustomMessage("raw-2", big),
+		];
+		// The failed slice ran to the tail with no budget cut; the anchored retry covers it whole,
+		// regardless of the token budget (one spawn keeps the one-attempt accounting honest).
+		const slice = selectSourceSlice(entries, undefined, 10, "raw-2");
+		expect(slice.entries.map((e) => e.id)).toEqual(["raw-1", "raw-2"]);
+		expect(slice.coversUpToId).toBe("raw-2");
+	});
 });

@@ -53,6 +53,31 @@ describe("sumSessionCost (whole-session, never rolls back)", () => {
 	});
 });
 
+describe("cost tier record (T2)", () => {
+	it("absence of tier stays valid for pre-existing entries; a real tier validates", () => {
+		expect(isCostEntry(costEntry("ok-1", 0.005) as unknown as Entry)).toBe(true);
+		expect(isCostEntry(costEntry("ok-2", 0.005, "observer", "primary") as unknown as Entry)).toBe(true);
+		expect(isCostEntry(costEntry("ok-3", 0.005, "observer", "fallback") as unknown as Entry)).toBe(true);
+		expect(isCostEntry(costEntry("bad-1", 0.005, "observer", "tier2") as unknown as Entry)).toBe(false);
+		expect(isCostEntry(costEntry("bad-2", 0.005, "observer", null as never) as unknown as Entry)).toBe(false);
+	});
+
+	it("round-trips a tiered cost file, treating a malformed tier as absent", () => {
+		const dir = mkdtempSync(join(tmpdir(), "om-cost-"));
+		try {
+			const path = runCostPath(dir, "obs-77");
+			writeWorkerCost(path, { costUsd: 0.0042, tier: "fallback" });
+			expect(readWorkerCost(path)).toEqual({ costUsd: 0.0042, tier: "fallback" });
+
+			writeWorkerCost(path, { costUsd: 0.0042, tier: "banana" as never });
+			// A malformed tier is not a hard read failure — it degrades to absent.
+			expect(readWorkerCost(path)).toEqual({ costUsd: 0.0042 });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("worker cost file IPC", () => {
 	it("round-trips a written cost file", () => {
 		const dir = mkdtempSync(join(tmpdir(), "om-cost-"));

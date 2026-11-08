@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { DEFAULTS, loadConfig, readEnvConfig } from "../src/config.js";
+import { DEFAULTS, loadConfig, modelChainFor, readEnvConfig } from "../src/config.js";
 
 let cwd: string;
 
@@ -64,6 +64,13 @@ describe("loadConfig — settings normalization", () => {
 		expect(readEnvConfig({})).toEqual({});
 	});
 
+	it("keeps a valid thinking level including the max level (a settings value must not silently fall back)", () => {
+		writeSettings({ models: { observer: { thinking: "max" }, consolidator: { thinking: "max" } } });
+		const config = loadConfig(cwd);
+		expect(config.models.observer.thinking).toBe("max");
+		expect(config.models.consolidator.thinking).toBe("max");
+	});
+
 	it("survives a malformed settings file rather than throwing", () => {
 		writeFileSync(join(cwd, ".pi", "settings.json"), "{ not json", "utf-8");
 		const config = loadConfig(cwd);
@@ -102,5 +109,32 @@ describe("loadConfig — eviction keys", () => {
 		const baseline = loadConfig(cwd);
 		writeSettings({ evictObservedEntries: "true" });
 		expect(loadConfig(cwd).evictObservedEntries).toBe(baseline.evictObservedEntries);
+	});
+});
+
+describe("modelChainFor — the runtime [config → session] two-tier chain", () => {
+	const config = DEFAULTS;
+
+	it("carries the configured model as tier 1 and the session model as tier 2, thinking inherited", () => {
+		const session = { model: { provider: "anthropic", id: "claude-whatever" }, thinkingLevel: "low" as const };
+		const { preferred, fallback } = modelChainFor("observer", config, session);
+
+		expect(preferred).toBe(config.models.observer);
+		// Structural mapping: provider/id carried, session thinking level inherited unchanged.
+		expect(fallback).toEqual({ provider: "anthropic", id: "claude-whatever", thinking: "low" });
+	});
+
+	it("returns no tier 2 when the session has no model (ctx.model may be undefined)", () => {
+		const { preferred, fallback } = modelChainFor("observer", config, { model: undefined });
+		expect(preferred).toBe(config.models.observer);
+		expect(fallback).toBeUndefined();
+	});
+
+	it("resolves each role independently and omits thinking when the session has none", () => {
+		const session = { model: { provider: "openai", id: "gpt-x" } };
+		expect(modelChainFor("consolidator", config, session).preferred).toBe(config.models.consolidator);
+		expect(modelChainFor("consolidator", config, session).fallback).toEqual({ provider: "openai", id: "gpt-x" });
+		// No thinking snapshot → no remapping, no default invention.
+		expect(modelChainFor("observer", config, session).fallback).not.toHaveProperty("thinking");
 	});
 });

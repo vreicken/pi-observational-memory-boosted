@@ -34,10 +34,13 @@ export function trackWorkerCost(pi: ExtensionAPI): void {
 
 	// Write before the role's agent_end shutdown handler runs (handlers fire in registration
 	// order; trackWorkerCost is registered first). Best-effort: a write failure must not crash
-	// the worker.
+	// the worker. The run's model tier rides along (OM_TIER, set by the orchestrator at spawn)
+	// so the om.cost ledger entry records which tier of the chain paid for it.
 	pi.on("agent_end", async () => {
+		const rawTier = process.env.OM_TIER;
+		const tier = rawTier === "primary" || rawTier === "fallback" ? rawTier : undefined;
 		try {
-			writeWorkerCost(costPath, { costUsd });
+			writeWorkerCost(costPath, tier ? { costUsd, tier } : { costUsd });
 		} catch {
 			// ignore — cost is non-critical telemetry
 		}
