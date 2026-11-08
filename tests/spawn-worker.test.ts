@@ -6,17 +6,17 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnWorker } from "../src/spawn/launch.js";
 
 /**
- * Test-file header note on deliberate unhit lines: the two lines that stay
- * unhit after this suite are both untestable, with the reasons stated per line:
+ * Test-file header note on the one deliberately unhit line left after this suite:
  *
- *  - launch.ts:37 — the `catch` fall-through in `resolvePiBinary` (realpathSync).
- *    Unreachable in tests: hitting it requires `process.argv[1]` to be a symlink
- *    whose target is missing at test runtime (i.e. a broken install).
- *  - launch.ts:98 (~99) — the SIGKILL fallback body in the abort handler, dead code
+ *  - launch.ts:98 — the SIGKILL fallback body in the abort handler, dead code
  *    under current semantics: `proc.killed` flips true the moment kill() is CALLED,
  *    so `!proc.killed` is false forever after the first SIGTERM, the 3s fallback
  *    callback never runs, and the guard line stays unhit (tracked in nocka_task
  *    e0dcef55-7be9-4b6f-9247-72a0d235e5fd).
+ *
+ * `resolvePiBinary`'s fall-through (launch.ts:37) is NOT listed here: it is reachable
+ * and covered by tests/spawn.smoke.test.ts, which drives `process.argv[1]` through
+ * the absent / missing / non-JS-entry cases. Every other line of this module is hit.
  */
 
 // Children are plain `node -e` scripts — no network, no pi binary needed. Everything

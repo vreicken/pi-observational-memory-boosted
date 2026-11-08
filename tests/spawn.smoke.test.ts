@@ -1,13 +1,14 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 /** Shoehorned: pi's ToolDefinition.execute takes 5 params; tests invoke the 2 used ones. */
 type ToolExec = { execute(toolCallId: string, params: unknown): Promise<unknown> };
 
-import { AGENT_EXTENSION_PATH, buildWorkerArgv, buildWorkerEnv, modelArg } from "../src/spawn/launch.js";
+import { AGENT_EXTENSION_PATH, buildWorkerArgv, buildWorkerEnv, modelArg, resolvePiBinary } from "../src/spawn/launch.js";
 import { readObserverResult, runResultPath, runsDir, writeObserverResult } from "../src/spawn/runs.js";
 import { registerObserverTool } from "../agent/observer/tool.js";
 
@@ -42,6 +43,29 @@ describe("launch argv + env", () => {
 
 	it("formats the model arg as provider/id", () => {
 		expect(modelArg(model)).toBe("anthropic/claude-sonnet-4-6");
+	});
+
+	it("falls back to `pi` on PATH when argv[1] is absent, missing, or not a JS entry", () => {
+		// The fallback is the broken-install/launcher path: it decides whether the worker
+		// runs `node <entry> ...` or bare `pi ...`. argv[1] is the only input, so drive it
+		// directly and restore it even if an assertion throws.
+		const saved = process.argv[1];
+		try {
+			// No script entry at all (e.g. `node -e`): the `if (entry)` guard fails.
+			process.argv[1] = "";
+			expect(resolvePiBinary()).toEqual({ command: "pi", baseArgs: [] });
+
+			// A recorded entry that no longer exists on disk (moved or broken symlink):
+			// realpathSync throws and the catch falls through to the PATH fallback.
+			process.argv[1] = join(tmpdir(), "om-no-such-pi-entry-9876.js");
+			expect(resolvePiBinary()).toEqual({ command: "pi", baseArgs: [] });
+
+			// A real entry that is not a .mjs/.cjs/.js module (e.g. a wrapper script).
+			process.argv[1] = fileURLToPath(import.meta.url);
+			expect(resolvePiBinary()).toEqual({ command: "pi", baseArgs: [] });
+		} finally {
+			process.argv[1] = saved;
+		}
 	});
 
 	it("sets the worker IPC env vars", () => {
