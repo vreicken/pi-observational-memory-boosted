@@ -54,6 +54,110 @@ function exactCoveredPendingBounds(branch: Entry[], idToIndex: Map<string, numbe
 	return resolved;
 }
 
+/** A cliff entry with its resolvable branch geometry, in branch order. */
+export type UnresolvedCliff = {
+	/** The declared span's end — the boundary the cliff declares accounted-for. */
+	coversUpToId: string;
+	/** The declaring covered-prefix tip id at commit (undefined for pre-shape entries). */
+	fromId: string | undefined;
+	/** Branch index of `coversUpToId` (the span's end, inclusive). */
+	coversIndex: number;
+	/** Branch index of `fromId`, or −1 when absent/unresolvable (span reads from the head). */
+	fromIndex: number;
+	/** Branch index of the cliff entry itself. */
+	index: number;
+};
+
+/**
+ * Declared-pending pre-pass (T3, load-bearing): branch indexes of pending boundaries that sit
+ * inside a cliff's declared span `(fromIndex, coversIndex]` and therefore never block — the
+ * declaration is a BRANCH PROPERTY, not walk order. Without this pre-pass the walk is
+ * branch-order and a recorded marker AFTER the cliff but covering a region the walk reads
+ * BEFORE the cliff stays blocked by the declared region's pending forever (machine-verified
+ * under-claim: with a cliff at raw-6, om-7/om-8 can never extend the tip and every later
+ * session snap re-folds at the cliff boundary). A cliff without a resolvable `fromId` reads
+ * from the branch head (`fromIndex` −1).
+ */
+export function declaredPendingBounds(branch: Entry[], idToIndex: Map<string, number>): Set<number> {
+	const spans: Array<{ fromIndex: number; coversIndex: number }> = [];
+	for (const entry of branch) {
+		if (!isObservationsCliffEntry(entry)) continue;
+		const coversIndex = idToIndex.get(entry.data.coversUpToId);
+		if (coversIndex === undefined) continue; // stale/foreign cliff — declares nothing locatable
+		const fromIndex = entry.data.fromId !== undefined ? (idToIndex.get(entry.data.fromId) ?? -1) : -1;
+		spans.push({ fromIndex, coversIndex });
+	}
+
+	const declared = new Set<number>();
+	if (spans.length === 0) return declared;
+	for (const entry of branch) {
+		if (!isObservationsPendingEntry(entry)) continue;
+		const bound = idToIndex.get(entry.data.coversUpToId);
+		if (bound === undefined) continue;
+		for (const span of spans) {
+			if (bound > span.fromIndex && bound <= span.coversIndex) {
+				declared.add(bound);
+				break;
+			}
+		}
+	}
+	return declared;
+}
+
+/**
+ * The pending boundaries that still count as holes for consumers that need "unresolved"
+ * directly (compaction's R5 wait guard): neither exact-covered (superseded by a recorded
+ * marker at C == P) nor declared (inside a cliff's accounted-for span). Same rule as
+ * coveredPrefix's pass-1 collection — one definition, every consumer.
+ */
+export function unresolvedPendingBounds(branch: Entry[], idToIndex?: Map<string, number>): Set<number> {
+	const indexes = idToIndex ?? entryIndexById(branch);
+	const resolved = exactCoveredPendingBounds(branch, indexes);
+	const declared = declaredPendingBounds(branch, indexes);
+	const bounds = new Set<number>();
+	for (const entry of branch) {
+		if (!isObservationsPendingEntry(entry)) continue;
+		const bound = indexes.get(entry.data.coversUpToId);
+		if (bound === undefined || resolved.has(bound) || declared.has(bound)) continue;
+		bounds.add(bound);
+	}
+	return bounds;
+}
+
+/**
+ * Unresolved cliffs in branch order: cliff entries whose declared region has never been
+ * observed — no recorded marker anywhere on the branch covers exactly `coversIndex` (the
+ * exact mirror of the exactCoveredPendingBounds rule; backfill success commits recorded at
+ * C == P, which drops the cliff from this set without mutating the durable record —
+ * resolution is always branch-derived).
+ */
+export function unresolvedCliffs(branch: Entry[]): UnresolvedCliff[] {
+	const idToIndex = entryIndexById(branch);
+	const recordedCovers = new Set<number>();
+	for (const entry of branch) {
+		if (!isObservationsRecordedEntry(entry)) continue;
+		const coversIndex = idToIndex.get(entry.data.coversUpToId);
+		if (coversIndex !== undefined) recordedCovers.add(coversIndex);
+	}
+
+	const cliffs: UnresolvedCliff[] = [];
+	for (let i = 0; i < branch.length; i++) {
+		const entry = branch[i];
+		if (!isObservationsCliffEntry(entry)) continue;
+		const coversIndex = idToIndex.get(entry.data.coversUpToId);
+		if (coversIndex === undefined) continue;
+		if (recordedCovers.has(coversIndex)) continue; // superseded: the region is observed now
+		cliffs.push({
+			coversUpToId: entry.data.coversUpToId,
+			fromId: entry.data.fromId,
+			coversIndex,
+			fromIndex: entry.data.fromId !== undefined ? (idToIndex.get(entry.data.fromId) ?? -1) : -1,
+			index: i,
+		});
+	}
+	return cliffs;
+}
+
 /**
  * The latest valid pending marker (append-only supersession — latest in branch order wins)
  * for one dispatch boundary. `undefined` means never attempted (or only invalid markers):
@@ -91,14 +195,17 @@ export function dispatchTierFor(pending: ObservationsPendingEntryData | undefine
  */
 export function earliestBlockingPendingBeyond(branch: Entry[], afterIndex: number): BlockingPending | undefined {
 	const idToIndex = entryIndexById(branch);
-	const resolved = exactCoveredPendingBounds(branch, idToIndex);
+	// One unresolved-hole rule for every consumer (T2 dispatch shares the exact-cover rule and
+	// now the declared-span rule too): resolved-by-exact-cover and declared-with-accounting
+	// pendings are not holes.
+	const unresolved = unresolvedPendingBounds(branch, idToIndex);
 
 	let earliest: BlockingPending | undefined;
 	for (const entry of branch) {
 		if (!isObservationsPendingEntry(entry)) continue;
 		const index = idToIndex.get(entry.data.coversUpToId);
 		if (index === undefined || index <= afterIndex) continue;
-		if (resolved.has(index)) continue;
+		if (!unresolved.has(index)) continue;
 		if (!earliest || index < earliest.index) earliest = { coversUpToId: entry.data.coversUpToId, index };
 	}
 	return earliest;
@@ -163,8 +270,12 @@ export function nextPendingAttempt(
  *   marker landed after later ones (removes the walk-order under-claim where om-7/om-8
  *   stayed blocked after a late appended retry resolved the hole between them).
  * - A cliff extends the tip to its coversIndex regardless of pendings within — the cliff IS
- *   the declaration that those regions are resolved-with-accounting. Pendings beyond the
- *   cliff's coversIndex (unresolved by the declaration) keep blocking later markers.
+ *   the declaration that those regions are resolved-with-accounting. Declared pendings are
+ *   resolved BEFORE the walk (declaredPendingBounds): a pending inside a cliff's declared
+ *   span `(fromIndex, coversIndex]` never blocks, so recorded markers covering regions the
+ *   walk reads before the cliff can still advance the tip — declaration is a branch property,
+ *   not walk order. Pendings beyond the cliff's coversIndex (unresolved by the declaration)
+ *   keep blocking later markers.
  * - Markers whose coversUpToId does not resolve on the branch, or resolves at/before the
  *   tip, are stale/foreign and ignored.
  *
@@ -182,12 +293,14 @@ export function coveredPrefix(branch: Entry[]): CoveredPrefixTip {
 	// already walked, so collect them all before any cover marker is evaluated. Pendings
 	// resolved by exact cover (below) are excluded here: they no longer block anything.
 	const resolved = exactCoveredPendingBounds(branch, idToIndex);
+	const declared = declaredPendingBounds(branch, idToIndex);
 	const pendingBounds = new Set<number>();
 	for (const entry of branch) {
 		if (!isObservationsPendingEntry(entry)) continue;
 		const bound = idToIndex.get(entry.data.coversUpToId);
 		if (bound === undefined) continue; // unresolved ids ignored
 		if (resolved.has(bound)) continue; // resolved by exact cover anywhere on the branch
+		if (declared.has(bound)) continue; // resolved-with-accounting by a cliff declaration
 		pendingBounds.add(bound);
 	}
 

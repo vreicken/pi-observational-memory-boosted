@@ -5,14 +5,18 @@ import {
 	PRIMARY_ATTEMPT_CAP,
 	buildObservationsPendingData,
 	coveredPrefix,
+	declaredPendingBounds,
 	dispatchTierFor,
 	earliestBlockingPendingBeyond,
+	entryIndexById,
 	latestPendingAttemptFor,
 	nextPendingAttempt,
 	isObservationsCliffData,
 	isObservationsCliffEntry,
 	isObservationsPendingData,
 	isObservationsPendingEntry,
+	unresolvedCliffs,
+	unresolvedPendingBounds,
 	type PendingOutcome,
 } from "../src/ledger/index.js";
 import {
@@ -515,5 +519,131 @@ describe("pending/cliff validators and builders", () => {
 		expect(isObservationsCliffData({})).toBe(false);
 		expect(isObservationsCliffData({ coversUpToId: 8 })).toBe(false);
 		expect(isObservationsCliffData(undefined)).toBe(false);
+	});
+});
+
+describe("coveredPrefix — cliff declaration is a branch property (T3 AC3 amendment)", () => {
+	it("extends the tip through POST-cliff recorded markers (the machine-verified under-claim fixed)", () => {
+		// The classic shape: pending-6 declared by a cliff at coversEnd raw-6 (fromId raw-5);
+		// om-7/om-8 were walked BEFORE the cliff in branch order and today stall the tip at
+		// raw-6 forever (pending-6 blocks them from (tip, C)). With the declared-pending
+		// pre-pass they extend the tip through raw-8 — declaration is a branch property.
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			textCustomMessage("raw-2", "b"),
+			textCustomMessage("raw-3", "c"),
+			textCustomMessage("raw-4", "d"),
+			textCustomMessage("raw-5", "e"),
+			observationsRecordedEntry("om-5", { observations: obs("01"), coversUpToId: "raw-5" }),
+			textCustomMessage("raw-6", "f"),
+			observationsPendingEntry("pending-6", { coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			textCustomMessage("raw-7", "g"),
+			observationsRecordedEntry("om-7", { observations: obs("02"), coversUpToId: "raw-7" }),
+			textCustomMessage("raw-8", "h"),
+			observationsRecordedEntry("om-8", { observations: obs("03"), coversUpToId: "raw-8" }),
+			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-5" }),
+		];
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-8", tipIndex: 10 });
+	});
+
+	it("bounds the declared span at fromId: a pending at-or-before the declaring tip is not covered by the declaration", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			observationsPendingEntry("pending-1", { coversUpToId: "raw-1", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			textCustomMessage("raw-2", "b"),
+			observationsCliffEntry("cliff-2", { coversUpToId: "raw-3", fromId: "raw-1" }),
+			textCustomMessage("raw-3", "c"),
+		];
+		const indexes = entryIndexById(branch);
+		// Span is bound-by-bound: (fromIndex raw-1 = 0, coversIndex raw-3 = 4] — the branch's
+		// only pending boundary (raw-1, index 0) sits AT the span start, not inside it.
+		expect(declaredPendingBounds(branch, indexes)).toEqual(new Set([]));
+		expect(unresolvedPendingBounds(branch)).toEqual(new Set([0]));
+		// The cliff's own walk still extends the tip to its declared end regardless.
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-3", tipIndex: 4 });
+	});
+
+	it("a pre-shape cliff without fromId reads its span from the branch head", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			observationsPendingEntry("pending-1", { coversUpToId: "raw-1", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			textCustomMessage("raw-2", "b"),
+			observationsCliffEntry("cliff-2", { coversUpToId: "raw-2" }),
+			textCustomMessage("raw-3", "c"),
+			observationsRecordedEntry("om-3", { observations: obs("01"), coversUpToId: "raw-3" }),
+		];
+		// pending-1 sits inside the head-anchored span and cannot block om-3.
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-3", tipIndex: 4 });
+	});
+
+	it("pendings beyond a declared span still block later markers (declaration is bounded)", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			observationsRecordedEntry("om-1", { observations: obs("01"), coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "b"),
+			observationsCliffEntry("cliff-2", { coversUpToId: "raw-2", fromId: "raw-1" }),
+			textCustomMessage("raw-3", "c"),
+			observationsPendingEntry("pending-3", { coversUpToId: "raw-3", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			textCustomMessage("raw-4", "d"),
+			observationsRecordedEntry("om-4", { observations: obs("02"), coversUpToId: "raw-4" }),
+		];
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-2", tipIndex: 2 });
+	});
+});
+
+describe("unresolvedCliffs / declaredPendingBounds / unresolvedPendingBounds (T3 helpers)", () => {
+	it("unresolvedCliffs lists resolvable cliffs whose declared boundary has no recorded cover, in branch order", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			textCustomMessage("raw-2", "b"),
+			observationsPendingEntry("pending-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			observationsCliffEntry("cliff-2", { coversUpToId: "raw-2", fromId: "raw-1" }),
+			textCustomMessage("raw-3", "c"),
+			observationsCliffEntry("cliff-ghost", { coversUpToId: "ghost" }),
+		];
+		expect(unresolvedCliffs(branch)).toEqual([
+			{ coversUpToId: "raw-2", fromId: "raw-1", coversIndex: 1, fromIndex: 0, index: 3 },
+		]);
+	});
+
+	it("a cliff whose coversIndex is exactly covered by a recorded marker leaves the unresolved set (derived, never mutated)", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			textCustomMessage("raw-2", "b"),
+			observationsPendingEntry("pending-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			observationsCliffEntry("cliff-2", { coversUpToId: "raw-2", fromId: "raw-1" }),
+			// Backfill success: a recorded marker committed at C == the cliff's coversIndex.
+			observationsRecordedEntry("om-backfill", { observations: obs("01"), coversUpToId: "raw-2" }),
+		];
+		expect(unresolvedCliffs(branch)).toEqual([]);
+		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-2", tipIndex: 1 });
+	});
+
+	it("unresolvedPendingBounds excludes exact-covered and declared pendings — the one unresolved-hole set", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			textCustomMessage("raw-2", "b"),
+			observationsPendingEntry("pending-declared", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			observationsCliffEntry("cliff-2", { coversUpToId: "raw-2", fromId: "raw-1" }),
+			textCustomMessage("raw-3", "c"),
+			observationsPendingEntry("pending-resolved", { coversUpToId: "raw-3", outcome: "empty", primaryAttempts: 1, fallbackAttempts: 0 }),
+			observationsRecordedEntry("om-retry", { observations: obs("01"), coversUpToId: "raw-3" }),
+			textCustomMessage("raw-4", "d"),
+			observationsPendingEntry("pending-open", { coversUpToId: "raw-4", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+		];
+		expect(unresolvedPendingBounds(branch)).toEqual(new Set([7])); // only raw-4
+	});
+
+	it("earliestBlockingPendingBeyond shares the amendment: declared pendings are not holes", () => {
+		const branch = [
+			textCustomMessage("raw-1", "a"),
+			textCustomMessage("raw-2", "b"),
+			observationsPendingEntry("pending-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			observationsCliffEntry("cliff-2", { coversUpToId: "raw-2", fromId: "raw-1" }),
+			textCustomMessage("raw-3", "c"),
+			observationsPendingEntry("pending-3", { coversUpToId: "raw-3", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+		];
+		// raw-2 is declared (accounted for by cliff-2); only the later raw-3 hole remains.
+		expect(earliestBlockingPendingBeyond(branch, -1)).toEqual({ coversUpToId: "raw-3", index: 4 });
 	});
 });

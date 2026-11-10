@@ -108,11 +108,18 @@ export type ObservationsPendingEntryData = {
 };
 
 /**
- * Minimal cliff entry — anchored on `coversUpToId` only; all further fields are pass-through
- * data that T3's fuller record shape will own. coveredPrefix reads just the anchor.
+ * Cliff entry (T3's fuller record on T1's anchor): `{ coversUpToId, fromId }`.
+ *
+ * `coversUpToId` stays the T1 anchor and is the only field the coveredPrefix primitive reads
+ * for validity (fail-closed on unknown data). `fromId` (optional) is T3's bounds field — the
+ * covered-prefix tip id at declaration — naming where an unobserved region STARTED so the
+ * declaration is a branch property: a pending whose boundary lies within a cliff's declared
+ * span `(fromIndex, coversIndex]` never blocks coverage, walk order notwithstanding. Absent
+ * (pre-shape entries) the span reads as starting at the branch head.
  */
 export type ObservationsCliffEntryData = {
 	coversUpToId: string;
+	fromId?: string;
 };
 
 export type CostEntryData = {
@@ -286,6 +293,19 @@ export function buildObservationsDroppedData(
 ): ObservationsDroppedEntryData | undefined {
 	if (observationTimestamps.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
 	return { observationTimestamps, coversUpToId };
+}
+
+/**
+ * Cliff record builder (T3): `{ coversUpToId, fromId }` anchored on `coversUpToId`; `fromId`
+ * carries the declaring tip when one exists (fresh-frontier all-failed declarations have no
+ * tip id — the field is simply omitted, and the span reads from the branch head).
+ */
+export function buildObservationsCliffData(
+	coversUpToId: string,
+	fromId?: string,
+): ObservationsCliffEntryData | undefined {
+	if (!isNonEmptyString(coversUpToId)) return undefined;
+	return { coversUpToId, ...(isNonEmptyString(fromId) ? { fromId } : {}) };
 }
 
 export function buildObservationsPendingData(
