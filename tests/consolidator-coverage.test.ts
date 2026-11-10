@@ -24,7 +24,13 @@ import {
 	consolidatedBatchCoverageNotes,
 	evaluateConsolidatorTrigger,
 } from "../src/hooks/consolidator-trigger.js";
-import { coveredPrefix, foldLedger, poolTokens, promotableObservations } from "../src/ledger/index.js";
+import {
+	coveredPrefix,
+	foldLedger,
+	OM_OBSERVATIONS_DROPPED,
+	poolTokens,
+	promotableObservations,
+} from "../src/ledger/index.js";
 import { Runtime } from "../src/runtime.js";
 import {
 	observation,
@@ -49,6 +55,7 @@ type Harness = {
 		getContextUsage: () => { tokens: number | null } | undefined;
 	};
 	runtime: Runtime;
+	appended: Array<{ customType: string; data: unknown }>;
 };
 
 function obs(ts: string, content: string, tokenCount = 10): TestObservation {
@@ -82,13 +89,17 @@ function makeTriggerHarness(
 	tempRoots.push(root);
 	runtime.memoryRoot = join(root, ".memory", "sess-1");
 
-	const pi = { on: () => {}, appendEntry: () => {} } as unknown as ExtensionAPI;
+	const appended: Array<{ customType: string; data: unknown }> = [];
+	const pi = {
+		on: () => {},
+		appendEntry: (customType: string, data: unknown) => appended.push({ customType, data }),
+	} as unknown as ExtensionAPI;
 	const ctx = {
 		hasUI: false,
 		sessionManager: { getBranch: () => branch, getEntries: () => branch },
 		getContextUsage: () => ({ tokens: 0 }),
 	};
-	return { pi, ctx, runtime };
+	return { pi, ctx, runtime, appended };
 }
 
 /** After a dispatching evaluate, await the fire-and-forget run so mocks stay clean. */
@@ -170,6 +181,50 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 		expect(poolTokens(foldLedger(branch).activeObservations)).toBe(220);
 		expect(spawnWorker).not.toHaveBeenCalled();
 		expect(h.runtime.consolidatorInFlight).toBe(false);
+	});
+
+	it("case 2b — a drain that IS legal under an open hole hands over ONLY in-prefix observations", async () => {
+		// The end-to-end pin for the task's core claim: the trigger's THRESHOLD and its DRAIN SET
+		// are both prefix-conditioned. Case 2 proves the threshold side (raw over, promotable
+		// under → no spawn); this proves the batch side — a spawn that fires while the hole is
+		// open must not carry a single post-hole observation, and must tombstone only what it
+		// carried. Without this, a drain that reads the raw pool behind a promotable threshold
+		// would pass every other case here.
+		const branch: TestEntry[] = [
+			...rawChain(8),
+			recorded("om-2", "raw-2", [
+				obs("2026-05-02T10:00:01", "pre-hole a"),
+				obs("2026-05-02T10:00:02", "pre-hole b"),
+			]),
+			observationsPendingEntry("pending-6", {
+				coversUpToId: "raw-6",
+				outcome: "failed",
+				primaryAttempts: 2,
+				fallbackAttempts: 3,
+			}),
+			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a", 100)]),
+			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-hole b", 100)]),
+		];
+		// Promotable 20 tok crosses the 20-token threshold, so the consolidator DOES fire.
+		// Target 10 keeps the newest pre-hole observation; the older one drains.
+		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 20, poolTargetTokens: 10 });
+		evaluateConsolidatorTrigger(h.pi, h.runtime, h.ctx);
+		await settleDispatch(h);
+
+		const prompt = lastPrompt()!;
+		expect(prompt).toContain("pre-hole a");
+		expect(prompt).not.toContain("pre-hole b"); // kept in the buffer by the target
+		expect(prompt).not.toContain("post-hole a");
+		expect(prompt).not.toContain("post-hole b");
+
+		// The tombstone follows the batch, not the raw pool: only the drained pre-hole timestamp.
+		const drops = h.appended.filter((entry) => entry.customType === OM_OBSERVATIONS_DROPPED);
+		expect(drops).toHaveLength(1);
+		expect(drops[0].data).toMatchObject({
+			observationTimestamps: ["2026-05-02T10:00:01"],
+		});
+		// The blocked observations stay active — they are waiting, not consolidated.
+		expect(foldLedger(branch).activeObservations.map((o) => o.timestamp)).toContain("2026-05-02T10:08:01");
 	});
 
 	it("case 3 — hole closed by retry (recorded at C == P): the tip jumps and the drained pool fires", async () => {
@@ -313,6 +368,41 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 		const notes = consolidatedBatchCoverageNotes(branch, promotableObservations(branch).observations);
 		expect(notes).toHaveLength(1);
 		expect(notes[0].line).toContain("between the start and 2026-05-02T10:06:00.000Z");
+	});
+
+	it("case 4f — a batch spanning TWO unresolved cliffs carries one note per cliff, in branch order", () => {
+		// Multiple terminal boundaries can exhaust before an intervening compaction, so a single
+		// batch can cross more than one declared gap. Each gap gets its own line, in branch order.
+		const branch: TestEntry[] = [
+			...rawChain(8),
+			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-gap a")]),
+			observationsPendingEntry("pending-4", {
+				coversUpToId: "raw-4",
+				outcome: "failed",
+				primaryAttempts: 2,
+				fallbackAttempts: 3,
+			}),
+			observationsCliffEntry("cliff-4", { coversUpToId: "raw-4", fromId: "raw-2" }),
+			recorded("om-5", "raw-5", [obs("2026-05-02T10:05:01", "between gaps")]),
+			observationsPendingEntry("pending-6", {
+				coversUpToId: "raw-6",
+				outcome: "failed",
+				primaryAttempts: 2,
+				fallbackAttempts: 3,
+			}),
+			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-4" }),
+			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-gap a")]),
+			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-gap b")]),
+		];
+		expect(coveredPrefix(branch).tipIndex).toBe(7);
+		const notes = consolidatedBatchCoverageNotes(branch, promotableObservations(branch).observations);
+		expect(notes).toHaveLength(2);
+		// Window 1 ends at raw-4 (10:04Z) → the note rides before the first later observation.
+		expect(notes[0].anchor).toBe("2026-05-02T10:05:01");
+		expect(notes[0].line).toContain("between 2026-05-02T10:02:00.000Z and 2026-05-02T10:04:00.000Z");
+		// Window 2 ends at raw-6 (10:06Z) → anchored before the first post-gap observation.
+		expect(notes[1].anchor).toBe("2026-05-02T10:07:01");
+		expect(notes[1].line).toContain("between 2026-05-02T10:04:00.000Z and 2026-05-02T10:06:00.000Z");
 	});
 
 	it("case 5 — attribution is first-valid-record-wins: a later in-prefix duplicate never re-attributes", () => {
