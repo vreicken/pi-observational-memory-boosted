@@ -25,17 +25,34 @@ export function sortObservations(observations: Observation[]): Observation[] {
  *
  * All three are model-free renders of durable state, regenerated each compaction (never edited
  * incrementally), so the projection cannot decay.
+ *
+ * `coverageGaps` (T3): one mechanical deterministic line per unresolved coverage cliff whose
+ * declared region lies strictly before the cutoff — the owner-decided SINGLE flavor, no
+ * outage framing and no loss framing, regardless of failed/empty/mixed marker mix. It is
+ * honest accounting: the model treats its memory as incomplete there instead of narrating
+ * over the window. Regenerated from the branch each compaction (the durable cliff record
+ * itself is never mutated); the raw entries survive every cut, so a later backfill can still
+ * observe the region.
  */
-export function renderSummary(journey: string | undefined, map: string | undefined, observations: Observation[]): string {
+export function renderSummary(
+	journey: string | undefined,
+	map: string | undefined,
+	observations: Observation[],
+	coverageGaps: string[] = [],
+): string {
 	const sorted = sortObservations(observations);
 	const journeyText = journey?.trim();
-	if (!journeyText && !map && sorted.length === 0) return "";
+	const gapLines = coverageGaps.filter((line) => line.length > 0);
+	if (!journeyText && !map && sorted.length === 0 && gapLines.length === 0) return "";
 
 	const parts: string[] = [CONTEXT_USAGE_INSTRUCTIONS];
 	if (journeyText) parts.push(`## Journey\n${journeyText}`);
 	if (map && map.trim().length > 0) parts.push(map);
 	if (sorted.length > 0) {
 		parts.push(`## Observations\n${sorted.map(observationToLine).join("\n")}`);
+	}
+	if (gapLines.length > 0) {
+		parts.push(`## Coverage notes\n${gapLines.join("\n")}`);
 	}
 	return parts.join("\n\n");
 }

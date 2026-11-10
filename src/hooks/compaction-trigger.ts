@@ -90,6 +90,10 @@ export function registerCompactionTrigger(pi: ExtensionAPI, runtime: Runtime): v
 				{
 					getBranch: () => ctx.sessionManager.getBranch() as Entry[],
 					notify: hasUI ? (text, level) => ui?.notify(text, level) : undefined,
+					appendEntry:
+						typeof pi.appendEntry === "function"
+							? (customType: string, data?: unknown) => pi.appendEntry(customType, data)
+							: undefined,
 				},
 				runtime,
 			);

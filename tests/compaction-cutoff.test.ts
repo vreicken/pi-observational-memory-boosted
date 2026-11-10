@@ -5,9 +5,12 @@ import { boundaryTailProposal, canSkipObserverWait, snapCutoff, snapFirstKeptEnt
 import {
 	contextEditEntry,
 	observation,
+	observationsCliffEntry,
+	observationsPendingEntry,
 	observationsRecordedEntry,
 	rawMessage,
 	toolResultMessage,
+	type TestEntry,
 } from "./fixtures/session.js";
 
 // 40 chars ⇒ 10 estimated tokens per source message.
@@ -186,5 +189,98 @@ describe("cutoff ↔ projection integration (no double representation)", () => {
 		// can enter it.
 		expect(projection.details).toEqual({ type: "om.folded", version: 1, observations: projection.observations });
 		expect(projection.observations.map((o) => o.content)).toEqual(["early"]);
+	});
+});
+
+describe("hole-aware snap (T3 AC1): the covered prefix bounds the candidates", () => {
+	// The pinned reproducing scenario (AC1, machine-verified numbers): recorded end-of-5 (tail
+	// 50), failed pending-6 (terminal, 2+3), recorded end-of-7 (tail 30), recorded end-of-8
+	// (tail 20). 40-char bodies ⇒ 10 tok/source entry.
+	function holeBranch(): TestEntry[] {
+		return [
+			rawMessage("raw-1", body),
+			rawMessage("raw-2", body),
+			rawMessage("raw-3", body),
+			rawMessage("raw-4", body),
+			rawMessage("raw-5", body),
+			observationsRecordedEntry("om-5", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-5" }),
+			rawMessage("raw-6", body),
+			observationsPendingEntry("pending-6", { coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			rawMessage("raw-7", body),
+			observationsRecordedEntry("om-7", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "raw-7" }),
+			rawMessage("raw-8", body),
+			observationsRecordedEntry("om-8", { observations: [observation("2026-05-02T10:00:03")], coversUpToId: "raw-8" }),
+			rawMessage("raw-9", body),
+			rawMessage("raw-10", body),
+		];
+	}
+
+	it("cuts at the covered-prefix tip for BOTH tailTokens 30 and 20 — the hole rides verbatim", () => {
+		// Today's hole-blind pick would land at end-of-7 (30 → firstKept raw-8) or end-of-8
+		// (20 → firstKept raw-9), silently folding chunk 6 with zero observations representing
+		// it. Hole-aware: the ONLY candidate inside the prefix is end-of-5, and the over-budget
+		// 50-tok tail is the accepted safety margin — never a blocker.
+		const branch = holeBranch();
+		expect(snapCutoff(branch, "raw-10", 30)).toEqual({ firstKeptId: "raw-6", tail: 50 });
+		expect(snapCutoff(branch, "raw-10", 20)).toEqual({ firstKeptId: "raw-6", tail: 50 });
+	});
+
+	it("stays byte-identical on the hole-free chain (the tip IS the latest marker)", () => {
+		// Identical skeleton minus the pending: candidate filter only removes hole-behind
+		// boundaries; every boundary here sits inside the tip, so the old picks return.
+		const branch = holeBranch().filter((entry) => entry.id !== "pending-6");
+		expect(snapCutoff(branch, "raw-10", 30)).toEqual({ firstKeptId: "raw-8", tail: 30 });
+		expect(snapCutoff(branch, "raw-10", 20)).toEqual({ firstKeptId: "raw-9", tail: 20 });
+	});
+
+	it("falls back to pi's proposal on a fresh frontier (tip undefined — nothing covered yet)", () => {
+		// A pending-only branch has no committed cover marker: the tip is −1 and every
+		// boundary would be outside the (empty) covered prefix.
+		const branch = [
+			rawMessage("raw-1", body),
+			observationsPendingEntry("pending-1", { coversUpToId: "raw-1", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			rawMessage("raw-2", body),
+		];
+		expect(snapCutoff(branch, "raw-2", 5)).toEqual({ firstKeptId: "raw-2", tail: undefined });
+	});
+
+	it("a declared cliff's coversIndex joins the candidate set and can advance the cut", () => {
+		// After the cliff declaration the region is NO LONGER a hole: the prefix extends past
+		// it and the cliff boundary becomes a legitimate snap target again.
+		const branch = [...holeBranch(), observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-5" })];
+		// Candidates {4, 6, 8, 10} — tails {50, 40, 30, 20}. 30 is exact at end-of-7, 20 exact
+		// at end-of-8: both now land past the declared region.
+		expect(snapCutoff(branch, "raw-10", 30)).toEqual({ firstKeptId: "raw-8", tail: 30 });
+		expect(snapCutoff(branch, "raw-10", 20)).toEqual({ firstKeptId: "raw-9", tail: 20 });
+	});
+});
+
+describe("canSkipObserverWait — the T3 hole clause (conservative R5 amendment)", () => {
+	// Tip end-of-1 (tail 40 ≤ target 50); an unresolved pending at raw-3 sits beyond the
+	// cutoff — its in-flight resolution can extend the prefix tip and move the snap.
+	const branch = [
+		rawMessage("raw-1", body),
+		observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+		rawMessage("raw-2", body),
+		rawMessage("raw-3", body),
+		observationsPendingEntry("pending-3", { coversUpToId: "raw-3", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+		rawMessage("raw-4", body),
+		rawMessage("raw-5", body),
+	];
+
+	it("waits when an UNRESOLVED pending boundary lies at-or-beyond the snapped cutoff", () => {
+		const snap = snapCutoff(branch, "raw-5", 40); // boundary end-of-1 → keep raw-2, tail 40
+		expect(snap).toEqual({ firstKeptId: "raw-2", tail: 40 });
+		// The hole's boundary (raw-3, index 3) is at-or-beyond cutoff index 1: never skip.
+		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 40, [])).toBe(false);
+	});
+
+	it("a declared (accounted-for) pending never blocks the skip", () => {
+		// The cliff resolves the pending as a branch property: no unresolved boundary remains
+		// at-or-beyond the cutoff, so the same shape skips as if the hole were absent.
+		const declared = [...branch, observationsCliffEntry("cliff-3", { coversUpToId: "raw-3", fromId: "raw-2" })];
+		const snap = snapCutoff(declared, "raw-5", 40);
+		expect(snap).toEqual({ firstKeptId: "raw-2", tail: 40 });
+		expect(canSkipObserverWait(declared, snap.firstKeptId, snap.tail, 40, [])).toBe(true);
 	});
 });

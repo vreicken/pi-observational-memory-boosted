@@ -4,25 +4,46 @@ import { listTopics, readJourney } from "../memory/paths.js";
 import type { Runtime } from "../runtime.js";
 import {
 	buildCompactionProjection,
+	buildObservationsCliffData,
+	coveredPrefix,
+	dispatchTierFor,
 	entryIndexById,
+	isObservationsCliffEntry,
 	isObservationsRecordedEntry,
 	isSourceEntry,
 	isValidCutPoint,
+	latestPendingAttemptFor,
 	rawTokensAfterIndex,
 	renderSummary,
+	unresolvedCliffs,
+	unresolvedPendingBounds,
+	earliestBlockingPendingBeyond,
+	OM_OBSERVATIONS_CLIFF,
 	type Entry,
 } from "../ledger/index.js";
 
-/** Distinct, branch-resolved coversUpToId indices of committed observation chunks, ascending. */
+/**
+ * Distinct, branch-resolved coversUpToId indices of committed chunk boundaries, ascending —
+ * from recorded AND cliff markers, restricted to the covered prefix (hole-aware snap, T3):
+ * a boundary beyond the prefix tip folds an unresolved hole — unobserved chunk content is
+ * represented by ZERO observations in the summary — so it is not a snap candidate. The cut
+ * may only land inside the covered prefix; unresolved gaps force the cut to the prefix tip
+ * and the hole rides verbatim in the tail (the tail may exceed `tailTokens` while a hole is
+ * unresolved — the tail is the safety margin, never a blocker on compaction itself). The
+ * prefix tip (T1's coveredPrefix) is undefined on a fresh frontier (nothing committed yet),
+ * where every boundary is un-covered — the caller falls back to pi's proposal unchanged.
+ */
 function chunkBoundaryIndices(branch: Entry[]): number[] {
 	const indexes = entryIndexById(branch);
 	const set = new Set<number>();
 	for (const entry of branch) {
-		if (!isObservationsRecordedEntry(entry)) continue;
+		if (!isObservationsRecordedEntry(entry) && !isObservationsCliffEntry(entry)) continue;
 		const idx = indexes.get(entry.data.coversUpToId);
 		if (idx !== undefined) set.add(idx);
 	}
-	return Array.from(set).sort((a, b) => a - b);
+	const tip = coveredPrefix(branch);
+	const withinPrefix = tip.tipIndex < 0 ? [] : Array.from(set).filter((idx) => idx <= tip.tipIndex);
+	return withinPrefix.sort((a, b) => a - b);
 }
 
 /** First source entry after `boundaryIndex` that is a valid cut point, or undefined. */
@@ -119,6 +140,15 @@ export function canSkipObserverWait(
 		const idx = indexes.get(coversUpToId);
 		if (idx === undefined || idx < cutoffIndex) return false;
 	}
+
+	// Condition 3 (T3, conservative): an UNRESOLVED pending whose boundary lies at-or-beyond the
+	// snapped cutoff could extend the prefix tip when it resolves (a recorded commit is exactly
+	// such an extension), and a moved tip moves the snap. Hole-free branches have no such
+	// pending, so this clause changes nothing there; declared (cliff-accounted) and exact-
+	// covered pendings are resolved and excluded by the same rule coveredPrefix uses.
+	for (const bound of unresolvedPendingBounds(branch)) {
+		if (bound >= cutoffIndex) return false;
+	}
 	return true;
 }
 
@@ -133,6 +163,13 @@ export type CompactionPreparationInputs = {
 	/** pi's proposed `firstKeptEntryId` when the compaction originated from pi's own preparation. */
 	proposedFirstKeptEntryId?: string;
 	notify?: (message: string, level?: "info" | "warning" | "error") => void;
+	/**
+	 * Durable commit callback (T3): appends a ledger custom entry to the session. Both call
+	 * sites provide `pi.appendEntry`. When absent, cliff declaration is skipped — analysis
+	 * without a commit path would silently re-discover the same impending cliff every
+	 * compaction, so the honest shape is to declare nothing.
+	 */
+	appendEntry?: (customType: string, data?: unknown) => void;
 };
 
 export type CompactionDraft = {
@@ -140,6 +177,73 @@ export type CompactionDraft = {
 	firstKeptEntryId: string;
 	details: unknown;
 };
+
+/**
+ * Cliff declaration at compaction preparation (T3, declare-then-snap): while the earliest
+ * unresolved hole beyond the current covered-prefix tip is TERMINAL — its latest pending
+ * marker has exhausted both pacing tiers (2 primary + 3 fallback, read from the durable
+ * branch, no wall clock) — commit an `om.observations.cliff` record naming the unobserved
+ * span, recompute the prefix, and continue; STOP at the first NON-terminal hole (a later
+ * cliff would falsely declare an unresolved non-terminal region: the cliff declares EVERY
+ * region from the tip through its coversUpToId accounted-for). An already-unresolved cliff
+ * naming the same boundary is never re-declared. Deterministic and idempotent: every commit
+ * is a NEW declaration, so the caller's warning notify fires exactly once per cliff.
+ *
+ * Recoverability rationale (why this is honest accounting, not loss): pi compaction never
+ * deletes raw entries from the branch file — the cliff is a CONTEXT-LEVEL state. The failed
+ * slice's deterministic entry ids survive compaction, so the chunk stays re-observable from
+ * raw branch entries (manual `/om:backfill` re-dispatches an observer over exactly this
+ * span; owner decision 2026-11-09: manual only).
+ */
+function declareTerminalCliffs(inputs: CompactionPreparationInputs): void {
+	if (!inputs.appendEntry) return;
+	for (;;) {
+		const branch = inputs.getBranch();
+		const tip = coveredPrefix(branch);
+		const hole = earliestBlockingPendingBeyond(branch, tip.tipIndex);
+		if (!hole) return; // no unresolved hole beyond the tip
+		if (dispatchTierFor(latestPendingAttemptFor(branch, hole.coversUpToId)) !== "terminal") {
+			return; // STOP: the earliest hole could still succeed — never declare behind it
+		}
+		// Dedupe guard: a boundary already carrying an unresolved cliff is declared (its
+		// pendings are branch-resolved and cannot reappear as holes); do not re-commit, and
+		// do not declare past it.
+		if (unresolvedCliffs(branch).some((cliff) => cliff.coversIndex === hole.index)) return;
+		const data = buildObservationsCliffData(hole.coversUpToId, tip.tipId);
+		if (!data) return; // fails closed; retries at the next compaction
+		inputs.appendEntry(OM_OBSERVATIONS_CLIFF, data);
+		inputs.notify?.(
+			"om: coverage cliff declared — no observations exist for this window; observation attempts were exhausted",
+			"warning",
+		);
+	}
+}
+
+/**
+ * Coverage-gap notice lines for one compaction: ONE mechanical deterministic line per
+ * unresolved cliff whose declared region lies strictly before the snapped cutoff (an
+ * unresolved cliff AT-or-past the cutoff rides verbatim in the tail — accounted-for content
+ * the model still sees raw). Derived from the span entry timestamps (raw entries survive
+ * compaction, so fromId/coversUpToId stay resolvable after any number of cuts), regenerated
+ * every compaction — the line must survive subsequent cuts while the region is unresolved.
+ * OWNER-DECIDED single flavor (2026-11-09), regardless of failed/empty marker mix.
+ */
+export function coverageGapNoticeLines(branch: Entry[], firstKeptId: string): string[] {
+	const indexes = entryIndexById(branch);
+	const cutoff = indexes.get(firstKeptId) ?? -1;
+	const lines: string[] = [];
+	for (const cliff of unresolvedCliffs(branch)) {
+		if (cliff.coversIndex >= cutoff) continue;
+		const fromEntry = cliff.fromIndex >= 0 ? branch[cliff.fromIndex] : undefined;
+		const toEntry = branch[cliff.coversIndex];
+		const fromTs = fromEntry?.timestamp ?? "the start";
+		const toTs = toEntry?.timestamp ?? "the tip";
+		lines.push(
+			`no observations exist for this window between ${fromTs} and ${toTs}; observation attempts were exhausted`,
+		);
+	}
+	return lines;
+}
 
 /**
  * Propose a kept-start for the boundary path, where pi has no preparation to borrow. Walk the
@@ -173,13 +277,18 @@ export async function prepareCompactionDraft(
 	runtime: Runtime,
 ): Promise<CompactionDraft> {
 	const tailTokens = runtime.config.tailTokens;
+
+	// Declare-then-snap: terminal holes become durable cliff records BEFORE the cutoff
+	// decision, so the declaration can extend the covered prefix past the declared region and
+	// the snap may legally advance past it (the cliff's coversIndex joins the candidate set).
+	declareTerminalCliffs(inputs);
+	let branch = inputs.getBranch();
 	const proposal =
-		inputs.proposedFirstKeptEntryId ?? boundaryTailProposal(inputs.getBranch(), tailTokens);
+		inputs.proposedFirstKeptEntryId ?? boundaryTailProposal(branch, tailTokens);
 
 	// Compute the snap from the CURRENT (pre-wait) branch. The snap only reads committed
 	// chunk boundaries (fixed at entry), so this is safe to do before any wait and lets
 	// us decide whether the wait is needed at all.
-	let branch = inputs.getBranch();
 	let snap = snapCutoff(branch, proposal, tailTokens);
 
 	// R5 fast path: skip the wait when no in-flight observer can affect this compaction
@@ -192,6 +301,11 @@ export async function prepareCompactionDraft(
 		inputs.notify?.("om: waiting for in-flight observers before folding…", "info");
 		await runtime.whenObserversIdle();
 		branch = inputs.getBranch();
+		// Observers settled: their commits resolved (or prolonged) holes, so re-declare before
+		// the re-snap — idempotent by construction (dedupe + stop-at-first-non-terminal). A
+		// fresh commit changes the branch, so re-read before re-snapping/rendering.
+		declareTerminalCliffs(inputs);
+		branch = inputs.getBranch();
 		snap = snapCutoff(branch, proposal, tailTokens);
 	}
 
@@ -202,7 +316,7 @@ export async function prepareCompactionDraft(
 	// the consolidator maintains; the map is the topic-file index.
 	const journey = readJourney(runtime.memoryRoot);
 	const map = renderMemoryMap(listTopics(runtime.memoryRoot));
-	const summary = renderSummary(journey, map, projection.observations);
+	const summary = renderSummary(journey, map, projection.observations, coverageGapNoticeLines(branch, snapped));
 
 	return { summary, firstKeptEntryId: snapped, details: projection.details };
 }
@@ -229,6 +343,10 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 					notify: hasUI
 						? (message, level) => ctx.ui.notify(message, level)
 						: undefined,
+					appendEntry:
+						typeof pi.appendEntry === "function"
+							? (customType: string, data?: unknown) => pi.appendEntry(customType, data)
+							: undefined,
 				},
 				runtime,
 			);
