@@ -11,6 +11,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerCompactCommand } from "./commands/compact.js";
+import { registerBackfillCommand } from "./commands/backfill.js";
 import { registerConsolidateCommand } from "./commands/consolidate.js";
 import { registerStatusCommand } from "./commands/status.js";
 import { registerCompactionHook } from "./hooks/compaction-hook.js";
@@ -95,5 +96,6 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 
 	registerStatusCommand(pi, runtime);
 	registerCompactCommand(pi, runtime);
+	registerBackfillCommand(pi, runtime);
 	registerConsolidateCommand(pi, runtime);
 }

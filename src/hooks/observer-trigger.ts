@@ -210,14 +210,20 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 	runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
 }
 
-async function dispatchObserver(
+export async function dispatchObserver(
 	pi: ExtensionAPI,
 	runtime: Runtime,
 	ctx: TriggerCtx,
 	slice: SourceSlice,
 	tier: "primary" | "fallback",
 	startAnchorId: string | undefined,
+	opts: { bookkeep?: boolean } = {},
 ): Promise<void> {
+	// bookkeep (default true): the ordinary dispatch path commits durable failure/empty
+	// markers and rolls the in-memory dispatched marker back. The manual backfill path sets
+	// bookkeep === false — a failed (or zero-observation) backfill must commit nothing and
+	// must never touch the auto-dispatch marker; see the catch block below.
+	const bookkeep = opts.bookkeep !== false;
 	const runId = nextRunId();
 	const controller = new AbortController();
 	const coversUpToId = slice.coversUpToId!;
@@ -297,8 +303,14 @@ async function dispatchObserver(
 			// Zero-observation success is a durable "empty" attempt, not silent coverage: the
 			// same bookkeeping as a hard failure runs (pending marker + dispatched-marker
 			// rollback), with the honest outcome recorded for /om:status and T3's cliff.
+			// A backfill run (bookkeep off) commits NOTHING durable on a zero-observation pass
+			// — an attempt marker would understate nothing but would claim a pacing slot on a
+			// boundary whose latest marker already sits at both caps (validator-enforced) —
+			// honestly unrepresentable; see the limitations note on /om:backfill.
 			runtime.status.workerDone(runId, 0);
-			bookkeepFailedAttempt(pi, runtime, ctx, controller, coversUpToId, startAnchorId, tier, "empty");
+			if (bookkeep) {
+				bookkeepFailedAttempt(pi, runtime, ctx, controller, coversUpToId, startAnchorId, tier, "empty");
+			}
 		}
 		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
 		if (ctx.hasUI && ctx.ui) {
@@ -314,7 +326,14 @@ async function dispatchObserver(
 		const message = error instanceof Error ? error.message : String(error);
 		runtime.lastWorkerError = message;
 		runtime.status.workerError(runId);
-		bookkeepFailedAttempt(pi, runtime, ctx, controller, coversUpToId, startAnchorId, tier, "failed");
+		// A failed BACKFILL attempt commits nothing durable (owner decision 2026-11-09, Option
+		// A): the region's pendings already sit at the validator caps (2 primary + 3 fallback),
+		// so the sixth attempt is unrepresentable under the unchanged schema — the honest
+		// shape is no write at all. The user was notified at dispatch; the durable cliff
+		// remains the accounting, and the region can be re-attempted by another invocation.
+		if (bookkeep) {
+			bookkeepFailedAttempt(pi, runtime, ctx, controller, coversUpToId, startAnchorId, tier, "failed");
+		}
 		// Errors bypass the coalescer: they use a different display level and
 		// should never be merged with info lines.
 		if (ctx.hasUI) ctx.ui?.notify(`om: observer failed: ${message}`, "error");

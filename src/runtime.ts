@@ -1,5 +1,12 @@
 import { type Config, DEFAULTS, loadConfig } from "./config.js";
-import { foldLedger, poolTokens, rawTokensSinceObservationCoverage, sumSessionCost, type Entry } from "./ledger/index.js";
+import {
+	coveredPrefix,
+	foldLedger,
+	poolTokens,
+	rawTokensAfterIndex,
+	sumSessionCost,
+	type Entry,
+} from "./ledger/index.js";
 import type { EvictionSpan } from "./ledger/eviction.js";
 import { StatusController } from "./ui/status-controller.js";
 
@@ -142,7 +149,12 @@ export class Runtime {
 		if (!this.enabled) return;
 		const folded = foldLedger(branch);
 		this.status.setGauges({
-			nextValue: rawTokensSinceObservationCoverage(branch),
+			// The "next observer" gauge reads from the COVERED PREFIX tip (T3, AC6) — not the
+			// hole-blind latest-coverage index: under an open hole the clock now counts only raw
+			// tokens past the prefix tip, so it reaches the chunk budget and fires dispatch even
+			// though committed markers exist beyond the hole. Byte-identical on hole-free chains
+			// (the prefix tip IS the latest committed marker there).
+			nextValue: rawTokensAfterIndex(branch, coveredPrefix(branch).tipIndex),
 			nextMax: this.config.chunkTokens,
 			poolValue: poolTokens(folded.activeObservations),
 			poolMax: this.config.consolidateAtPoolTokens,

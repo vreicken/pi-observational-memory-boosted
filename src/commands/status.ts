@@ -7,6 +7,7 @@ import {
 	poolTokens,
 	rawTokensSinceObservationCoverage,
 	sumSessionCost,
+	unresolvedCliffs,
 	type Entry,
 } from "../ledger/index.js";
 import { listTopics, readJourney } from "../memory/paths.js";
@@ -38,12 +39,21 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			// dispatch pi dropped wholesale (failed validation) is de-credited rather than reported.
 			const confirmed = confirmedEvictionSpans(runtime.evictionRecords, omissionTargetIds(branch));
 			const evictions = evictionRecordStats(confirmed);
+			// Unresolved coverage cliffs, derived from branch state (never mutated — a backfill
+			// success flips this line automatically when its recorded marker supersedes the cliff).
+			const cliffs = unresolvedCliffs(branch);
 
 			const lines = [
 				`om status`,
 				`  observers in flight: ${runtime.observersInFlight.size} / ${runtime.config.observerConcurrency}`,
 				`  active observations: ${folded.activeObservations.length}`,
 				`  next observer: ${sinceObservation.toLocaleString()} / ${runtime.config.chunkTokens.toLocaleString()} tok`,
+				...(cliffs.length === 0
+					? []
+					: cliffs.map(
+						(cliff) =>
+							`  coverage cliff: covers ${cliff.coversUpToId} (from ${cliff.fromId ?? "start"}) — no observations; attempts exhausted; backfill available via /om:backfill`,
+					)),
 				`  pool: ${pool.toLocaleString()} tok (target ${runtime.config.poolTargetTokens.toLocaleString()}, consolidate at ${runtime.config.consolidateAtPoolTokens.toLocaleString()})`,
 				`  evictions: ${evictions.count.toLocaleString()} entr${evictions.count === 1 ? "y" : "ies"} omitted (~${evictions.tokens.toLocaleString()} tok projected-context freed)`,
 				`  consolidator: ${runtime.consolidatorInFlight ? "running" : "idle"}`,

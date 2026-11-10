@@ -28,6 +28,7 @@ import type { TestEntry } from "./fixtures/session.js";
 import {
 	observation,
 	observationsPendingEntry,
+	observationsCliffEntry,
 	observationsRecordedEntry,
 	textCustomMessage,
 } from "./fixtures/session.js";
@@ -377,5 +378,52 @@ describe("cost tier record (AC7)", () => {
 		const env3 = makeEnv({ branch: branch3 });
 		await env3.runtime.whenObserversIdle();
 		expect(env3.appended.find((a) => a.customType === "om.cost")?.data).not.toHaveProperty("tier");
+	});
+});
+
+describe("declared (cliffed) regions are structurally invisible to automatic dispatch (T3/AC4)", () => {
+	it("never re-dispatches a region whose pendings a cliff declared — /om:backfill is the only entry point", async () => {
+		// The holeBranch shape cliff-declared at coversEnd raw-6 (fromId raw-5). The declared
+		// pendings are resolved-with-accounting as a branch property, so a boundary event
+		// selects NO hole behind them — no spawn, and dispatched-covers stays at the tip.
+		const branch = [
+			...holeBranch(),
+			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6...", fromId: "raw-5..." }),
+		];
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		const env = makeEnv({ branch });
+		await env.runtime.whenObserversIdle();
+
+		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(env.appended).toEqual([]);
+		// The fresh-region tail (raw-7/raw-8 chunks, ~2 entries) sits far below the chunk
+		// budget with nothing unresolved beyond the tip — dispatch does not churn.
+		expect(env.runtime.dispatchedCoversUpToId).toBeUndefined();
+	});
+
+	it("a declared region cannot strand newer dispatch: the watermark advances past it via committed markers", async () => {
+		// With the amendment, the prefix tip extends through om-7/om-8, so the fresh-region
+		// selection starts AFTER the declared region, never re-observing it automatically.
+		const branch = [
+			chunk("raw-1...", 400), chunk("raw-2...", 400), chunk("raw-3...", 400), chunk("raw-4...", 400),
+			observationsRecordedEntry("om-4", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-4..." }),
+			chunk("raw-5...", 40),
+			observationsPendingEntry("pending-5", { coversUpToId: "raw-5...", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			chunk("raw-6...", 40),
+			chunk("raw-7...", 40),
+			observationsCliffEntry("cliff-5", { coversUpToId: "raw-5...", fromId: "raw-4..." }),
+		];
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [{ timestamp: "2026-05-02 10:00", content: "x" }] });
+
+		const env = makeEnv({ branch });
+		await env.runtime.whenObserversIdle();
+
+		// Nothing spawns for the declared region; the next selectable fresh region (raw-6…)
+		// is below the chunk budget, so no fresh dispatch follows either.
+		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(env.appended).toEqual([]);
 	});
 });

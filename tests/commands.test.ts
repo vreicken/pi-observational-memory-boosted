@@ -15,7 +15,7 @@ import { registerConsolidateCommand } from "../src/commands/consolidate.js";
 import { registerStatusCommand } from "../src/commands/status.js";
 import { evaluateConsolidatorTrigger } from "../src/hooks/consolidator-trigger.js";
 import { Runtime } from "../src/runtime.js";
-import { assistantToolCallMessage, observation, observationsRecordedEntry, rawMessage, contextEditEntry, type TestEntry } from "./fixtures/session.js";
+import { assistantToolCallMessage, observation, observationsCliffEntry, observationsPendingEntry, observationsRecordedEntry, rawMessage, contextEditEntry, type TestEntry } from "./fixtures/session.js";
 
 type Notification = { message: string; level?: "info" | "warning" | "error" };
 type UIStub = {
@@ -379,5 +379,60 @@ describe("registerStatusCommand", () => {
 		expect(report).toContain("last compaction wait: n/a");
 		expect(report).toContain("last error: none");
 		expect(report).toContain("context: 1,234 /");
+	});
+});
+
+describe("registerStatusCommand — coverage cliff lines (T3 AC2c)", () => {
+	const body = "x".repeat(40);
+
+	function cliffBranch(): TestEntry[] {
+		return [
+			rawMessage("raw-1", body),
+			rawMessage("raw-2", body),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-2" }),
+			rawMessage("raw-3", body),
+			observationsPendingEntry("pending-3", { coversUpToId: "raw-3", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			observationsCliffEntry("cliff-3", { coversUpToId: "raw-3", fromId: "raw-2" }),
+			rawMessage("raw-4", body),
+		];
+	}
+
+	it("lists unresolved coverage cliffs, derived from branch state", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		registerStatusCommand(pi, runtime);
+		const branch = cliffBranch();
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("coverage cliff: covers raw-3 (from raw-2)");
+		expect(report).toContain("attempts exhausted");
+		expect(report).toContain("/om:backfill");
+	});
+
+	it("drops the line once the declared region is observed (derived resolution — the record is never mutated)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		registerStatusCommand(pi, runtime);
+		const branch = [
+			...cliffBranch(),
+			// Backfill success: recorded marker committed at C == the cliff's coversIndex.
+			observationsRecordedEntry("om-backfill", { observations: [observation("2026-05-02T10:00:05")], coversUpToId: "raw-3" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		expect(notifications[0].message).not.toContain("coverage cliff");
 	});
 });
