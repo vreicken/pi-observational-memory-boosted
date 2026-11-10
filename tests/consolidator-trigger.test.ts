@@ -266,17 +266,20 @@ describe("consolidator trigger", () => {
 			expect(harness.notifications.some((n) => n.message === "om: consolidator promoted 0 obs")).toBe(true);
 		});
 
-		it("writes no tombstone when the branch has no source entry to anchor coversUpToId", async () => {
+		it("does not spawn when the only recorded marker's anchor does not resolve on the branch", async () => {
+			// T4: attribution mirrors coveredPrefix's stale/foreign rule — a recorded marker whose
+			// coversUpToId cannot be located contributes NO prefix evidence, so its observations
+			// are not promotable and a raw-pool-only trigger would be a legal no-op spawn.
 			const harness = register(
 				makeHarness({ branch: ledgerBranch([OLD_OBS, NEW_OBS], { withSourceEntries: false }) }),
 			);
 			vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
 
 			evaluateConsolidatorTrigger(harness.pi, harness.runtime, harness.ctx);
-			await settleDispatch(harness);
+			await new Promise((resolve) => setTimeout(resolve, 5));
 
+			expect(spawnWorker).not.toHaveBeenCalled();
 			expect(harness.appended).toHaveLength(0);
-			expect(existsSync(join(harness.memoryRoot, "INDEX.md"))).toBe(true);
 		});
 
 		it("stays silent on the toast path when there is no UI", async () => {

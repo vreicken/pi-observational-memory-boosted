@@ -1,6 +1,7 @@
 import { entryIndexById } from "./progress.js";
 import {
 	type Entry,
+	type Observation,
 	type PendingAttemptTier,
 	type PendingOutcome,
 	PRIMARY_ATTEMPT_CAP,
@@ -8,6 +9,7 @@ import {
 	buildObservationsPendingData,
 	isNonEmptyString,
 	isObservationsCliffEntry,
+	isObservationsDroppedEntry,
 	isObservationsPendingEntry,
 	isObservationsRecordedEntry,
 	type ObservationsPendingEntryData,
@@ -156,6 +158,69 @@ export function unresolvedCliffs(branch: Entry[]): UnresolvedCliff[] {
 		});
 	}
 	return cliffs;
+}
+
+/** The in-prefix promotable observation pool: consolidation's drain set (T4). */
+export type PromotableObservations = {
+	/** Active (non-tombstoned) observations whose originating marker lies inside the covered prefix, in fold (first-valid-record-wins) order. */
+	observations: Observation[];
+	/** Token total of `observations`. */
+	tokens: number;
+};
+
+/**
+ * The promotion batches a consolidator may legally drain: observations whose ORIGINATING
+ * `om.observations.recorded` marker lies inside the contiguous covered prefix (T4, task
+ * 2a95360e — owner's determinism rule). Consolidating conclusions delivered by a marker
+ * BEYOND the prefix while the prefix is severed severs the durable tier's derivation chains:
+ * the memory would present x+1 conclusions as standing facts while x is missing. Post-hole
+ * observations wait in the raw pool until a hole-closing retry or a T3 cliff extends the tip
+ * past their origin (then they become promotable, with the cliff fee note as batch metadata).
+ *
+ * Attribution mirrors foldLedger exactly: FIRST-VALID-RECORD-WINS by timestamp — an attempt-
+ * duplicate of an older timestamp in a LATER marker never re-attributes the observation.
+ * Marker validity mirrors coveredPrefix: a recorded marker whose coversUpToId does not resolve
+ * on the branch is stale/foreign and is skipped BOTH as a tip candidate and as an attribution
+ * origin (its observations stay raw-pool-only unless a later in-prefix marker re-delivers
+ * them). Tombstones subtract at timestamp level exactly as foldLedger drops them — drop
+ * entries are walk-invisible to the coverage prefix and contribute nothing else here.
+ */
+export function promotableObservations(branch: Entry[]): PromotableObservations {
+	const idToIndex = entryIndexById(branch);
+	const tipIndex = coveredPrefix(branch).tipIndex;
+
+	// Attribution walk — branch order, first-valid-record-wins. The branch index of the first
+	// valid marker carrying a timestamp IS that observation's origin for prefix-range tests.
+	const attributed = new Map<string, { observation: Observation; coversIndex: number }>();
+	for (const entry of branch) {
+		if (!isObservationsRecordedEntry(entry)) continue;
+		const coversIndex = idToIndex.get(entry.data.coversUpToId);
+		if (coversIndex === undefined) continue; // stale/foreign marker — no prefix evidence
+		for (const observation of entry.data.observations) {
+			if (attributed.has(observation.timestamp)) continue;
+			attributed.set(observation.timestamp, { observation, coversIndex });
+		}
+	}
+
+	// Tombstone subtraction at timestamp level, exactly as foldLedger does (all valid drop
+	// entries subtract, regardless of their anchor — drops never figure in coverage semantics).
+	const dropped = new Set<string>();
+	for (const entry of branch) {
+		if (!isObservationsDroppedEntry(entry)) continue;
+		for (const timestamp of entry.data.observationTimestamps) dropped.add(timestamp);
+	}
+
+	const observations: Observation[] = [];
+	let tokens = 0;
+	for (const { observation, coversIndex } of attributed.values()) {
+		// An origin at/before the tip lies inside the covered prefix — promotable. Beyond it
+		// (blocked or fresh frontier, tipIndex −1 included) it waits for a retry or a cliff.
+		if (coversIndex > tipIndex) continue;
+		if (dropped.has(observation.timestamp)) continue;
+		observations.push(observation);
+		tokens += observation.tokenCount;
+	}
+	return { observations, tokens };
 }
 
 /**

@@ -1,8 +1,8 @@
 import { type Config, DEFAULTS, loadConfig } from "./config.js";
 import {
 	coveredPrefix,
-	foldLedger,
 	poolTokens,
+	promotableObservations,
 	rawTokensAfterIndex,
 	sumSessionCost,
 	type Entry,
@@ -147,7 +147,6 @@ export class Runtime {
 	/** Recompute the live footer gauges (next-observer + pool + context) from the current branch. */
 	refreshFooterGauges(branch: Entry[], contextTokens?: number | null): void {
 		if (!this.enabled) return;
-		const folded = foldLedger(branch);
 		this.status.setGauges({
 			// The "next observer" gauge reads from the COVERED PREFIX tip (T3, AC6) — not the
 			// hole-blind latest-coverage index: under an open hole the clock now counts only raw
@@ -156,7 +155,11 @@ export class Runtime {
 			// (the prefix tip IS the latest committed marker there).
 			nextValue: rawTokensAfterIndex(branch, coveredPrefix(branch).tipIndex),
 			nextMax: this.config.chunkTokens,
-			poolValue: poolTokens(folded.activeObservations),
+			// The pool gauge is the consolidator CLOCK (T4): it reflects the PROMOTABLE pool —
+			// the trigger's actual input — so a raw buffer ballooning behind an unresolved hole
+			// reads honestly as "not consolidating yet", not as a clock past its threshold.
+			// The full raw buffer is visible via /om:status's raw/promotable split.
+			poolValue: poolTokens(promotableObservations(branch).observations),
 			poolMax: this.config.consolidateAtPoolTokens,
 			ctxValue: contextTokens ?? 0,
 			ctxMax: this.config.compactAtContextTokens,

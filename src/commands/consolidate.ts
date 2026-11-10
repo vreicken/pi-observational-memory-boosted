@@ -1,15 +1,24 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { foldLedger, poolTokens, selectPromotionOverflow, type Entry } from "../ledger/index.js";
+import {
+	foldLedger,
+	poolTokens,
+	promotableObservations,
+	selectPromotionOverflow,
+	type Entry,
+} from "../ledger/index.js";
 import type { Runtime } from "../runtime.js";
 import { evaluateConsolidatorTrigger } from "../hooks/consolidator-trigger.js";
 
 /**
- * Force a consolidation now, ignoring the pool threshold. Promotes the oldest observations
- * above `poolTargetTokens`; no-op when there is nothing above target or one is already running.
+ * Force a consolidation now, ignoring the pool threshold — never the covered-prefix rule
+ * (T4): a manual keystroke bypasses the THRESHOLD on the promotable pool exactly as the
+ * automatic trigger does, but still drains only observations whose originating marker lies
+ * inside the covered prefix. No-op when nothing promotable is above target, the prefix
+ * gates the whole pool, or one run is already in flight.
  */
 export function registerConsolidateCommand(pi: ExtensionAPI, runtime: Runtime): void {
 	pi.registerCommand("om:consolidate", {
-		description: "Force an observational-memory consolidation now (ignores the pool threshold)",
+		description: "Force an observational-memory consolidation now (ignores the pool threshold, never the covered-prefix rule)",
 		handler: async (_args, ctx) => {
 			if (!runtime.enabled) {
 				if (ctx.hasUI) ctx.ui.notify("om is off (use /om on to enable)", "info");
@@ -21,12 +30,21 @@ export function registerConsolidateCommand(pi: ExtensionAPI, runtime: Runtime): 
 			}
 			runtime.ensureConfig(ctx.cwd);
 			const branch = ctx.sessionManager.getBranch() as Entry[];
-			const active = foldLedger(branch).activeObservations;
-			const { promote } = selectPromotionOverflow(active, runtime.config.poolTargetTokens);
+			const promotable = promotableObservations(branch);
+			const { promote } = selectPromotionOverflow(promotable.observations, runtime.config.poolTargetTokens);
 			if (promote.length === 0) {
 				if (ctx.hasUI) {
+					const rawPool = poolTokens(foldLedger(branch).activeObservations);
+					// Present the pool honestly: a raw buffer sitting above the promotable one
+					// means an unresolved coverage hole gates the drain — expected and correct
+					// behavior under the strict-prefix rule (owner ruling 2026-11-11), never a
+					// condition to work around here.
+					const holeGated = rawPool > promotable.tokens;
+					const gatedNote = holeGated
+						? `; ${(rawPool - promotable.tokens).toLocaleString()} tok of the raw buffer sits behind an unresolved coverage hole and drains at the next retry or cliff`
+						: "";
 					ctx.ui.notify(
-						`om: nothing to consolidate (pool ${poolTokens(active).toLocaleString()} tok <= target ${runtime.config.poolTargetTokens.toLocaleString()} tok)`,
+						`om: nothing to consolidate (promotable ${promotable.tokens.toLocaleString()} tok <= target ${runtime.config.poolTargetTokens.toLocaleString()} tok${gatedNote})`,
 						"info",
 					);
 				}

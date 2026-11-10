@@ -1,8 +1,8 @@
 /**
- * Phase B consolidator clock. When the active observation pool crosses
- * `consolidateAtPoolTokens`, promote the oldest observations (above `poolTargetTokens`) into
- * durable `.memory/` topic files via a subprocess consolidator, then tombstone exactly the
- * timestamps it reports back.
+ * Phase B consolidator clock. When the PROMOTABLE observation pool (in-prefix observations
+ * only — T4) crosses `consolidateAtPoolTokens`, promote the oldest promotable observations
+ * (above `poolTargetTokens`) into durable `.memory/` topic files via a subprocess
+ * consolidator, then tombstone exactly the timestamps it reports back.
  *
  * Runs in the BACKGROUND, mirroring the observer trigger (turn_end / agent_start), strictly
  * one at a time (design risk 4). Compaction does not wait for it (R5).
@@ -22,8 +22,10 @@ import {
 	lastSourceEntryId,
 	observationToLine,
 	poolTokens,
+	promotableObservations,
 	selectPromotionOverflow,
 	sortObservations,
+	unresolvedCliffs,
 	type Entry,
 	type Observation,
 } from "../ledger/index.js";
@@ -50,15 +52,93 @@ function nextRunId(): string {
 }
 
 /**
+ * Insert one mechanical coverage-discontinuity line per unresolved cliff (T3's single owner
+ * flavor) into a consolidator batch — batch metadata for observations that ride OVER a
+ * declared unobserved window. `anchor` names the sorted observation line the note precedes;
+ * `undefined` = the head of the batch (the batch starts inside the discontinuity).
+ */
+export type ConsolidatorBatchNote = {
+	anchor: string | undefined;
+	line: string;
+};
+
+/**
+ * Cliff fee notes for one promotion batch (T4, research draft item 6 — task 2a95360e).
+ *
+ * A batch carries the note for an unresolved cliff exactly when at least one promoted
+ * observation post-dates the window's end (`timestamp > toTs`): those observations ride
+ * across the declared gap, so the durable files they feed would otherwise narrate over a
+ * severed derivation chain without knowing it. A batch that sits entirely BEFORE the window
+ * carries no note — it cannot narrate across a discontinuity it never reaches; the batch that
+ * eventually sits on the other side carries its own. A batch sitting entirely AFTER the window
+ * still gets the note, anchored at the head of the batch (span-edge attachment).
+ *
+ * Timestamps compare lexicographically — both sides share the session clock shape
+ * ("YYYY-MM-DDTHH:MM:SS[.NN]"), and unresolved-cliff windows are always anchored on a
+ * real source entry. Superseded (backfilled) cliffs never appear here: unresolvedCliffs
+ * derives them out, so an observed region produces no note.
+ */
+export function consolidatedBatchCoverageNotes(branch: Entry[], promote: Observation[]): ConsolidatorBatchNote[] {
+	if (promote.length === 0) return [];
+	const sorted = sortObservations(promote);
+	const notes: ConsolidatorBatchNote[] = [];
+	for (const cliff of unresolvedCliffs(branch)) {
+		// Same span-entry derivation as T3's compaction notice (coverageGapNoticeLines): raw
+		// entries survive every cut, so fromId/coversUpToId stay resolvable here.
+		const fromEntry = cliff.fromIndex >= 0 ? branch[cliff.fromIndex] : undefined;
+		const toEntry = branch[cliff.coversIndex];
+		const toTs = toEntry?.timestamp;
+		if (typeof toTs !== "string") continue; // fail-closed: no resolvable window end, no note
+		const fromTs = fromEntry?.timestamp ?? "the start";
+		const anchorIdx = sorted.findIndex((observation) => observation.timestamp > toTs);
+		if (anchorIdx === -1) continue; // batch sits entirely before the window
+		notes.push({
+			anchor: anchorIdx === 0 ? undefined : sorted[anchorIdx].timestamp,
+			line: `no observations exist for this window between ${fromTs} and ${toTs}; observation attempts were exhausted`,
+		});
+	}
+	return notes;
+}
+
+function renderBatchObservationLines(promote: Observation[], notes: ConsolidatorBatchNote[]): string {
+	const sorted = sortObservations(promote);
+	const headNotes = notes.filter((note) => note.anchor === undefined);
+	const notesByAnchor = new Map<string, string[]>();
+	for (const note of notes) {
+		if (note.anchor === undefined) continue; // head notes render first, in cliff order
+		const lines = notesByAnchor.get(note.anchor) ?? [];
+		lines.push(note.line);
+		notesByAnchor.set(note.anchor, lines);
+	}
+
+	const lines: string[] = [];
+	for (const note of headNotes) lines.push(`[coverage note] ${note.line}`);
+	for (const observation of sorted) {
+		for (const noteLine of notesByAnchor.get(observation.timestamp) ?? []) {
+			lines.push(`[coverage note] ${noteLine}`);
+		}
+		lines.push(observationToLine(observation));
+	}
+	return lines.join("\n");
+}
+
+/**
  * Build the consolidator's `-p` prompt: current time + current index + current journey + the
  * overflow lines. The journey is included verbatim so the consolidator updates it in place
  * (append a segment for this batch; compress the old tail only if over `journeyTargetTokens`).
+ * `branch` feeds the cliff fee notes — batch metadata for observations riding over an
+ * unobserved window (T4).
  */
-function buildConsolidatorPrompt(memoryRoot: string, promote: Observation[], journeyTargetTokens: number): string {
+function buildConsolidatorPrompt(
+	memoryRoot: string,
+	promote: Observation[],
+	journeyTargetTokens: number,
+	branch: Entry[],
+): string {
 	const indexText = renderIndexFile(listTopics(memoryRoot));
 	const journeyText = readJourney(memoryRoot);
 	const journeyWords = Math.round((journeyTargetTokens * 3) / 4);
-	const obsLines = sortObservations(promote).map(observationToLine).join("\n");
+	const obsLines = renderBatchObservationLines(promote, consolidatedBatchCoverageNotes(branch, promote));
 	return (
 		`Current local time: ${nowTimestamp()}\n\n` +
 		"You are folding the observations below into the durable topic files under .memory/. " +
@@ -73,8 +153,10 @@ function buildConsolidatorPrompt(memoryRoot: string, promote: Observation[], jou
 		`${obsLines}\n` +
 		"===== END OBSERVATIONS =====\n\n" +
 		"Fold every observation above into topic files (create/merge/rewrite as needed). Then update " +
-		`.memory/JOURNEY.md per your instructions — keep it under ~${journeyTargetTokens} tokens (~${journeyWords} words), ` +
-		"purely descriptive, no advice or next steps. Finish with a one-sentence confirmation."
+		".memory/JOURNEY.md per your instructions — keep it under ~" + journeyTargetTokens + " tokens (~" + journeyWords + " words), " +
+		"purely descriptive, no advice or next steps. Where the observation list carries a `[coverage note]` " +
+		"line, acknowledge the discontinuity in place — a JOURNEY segment or topic file drawing on observations " +
+		"from both sides of the note must not narrate across the gap it marks. Finish with a one-sentence confirmation."
 	);
 }
 
@@ -83,10 +165,16 @@ export function evaluateConsolidatorTrigger(pi: ExtensionAPI, runtime: Runtime, 
 	if (runtime.consolidatorInFlight) return;
 
 	const branch = ctx.sessionManager.getBranch();
-	const active = foldLedger(branch).activeObservations;
-	if (poolTokens(active) < runtime.config.consolidateAtPoolTokens) return;
+	// T4 (task 2a95360e): trigger conditioning — the threshold AND the drain evaluate on the
+	// PROMOTABLE pool (in-prefix observations), never the raw pool. A spawn while a hole holds
+	// could legally do nothing (every drainable observation sits behind the hole); after a
+	// drain the promotable remainder is below target, so self-suppression is structural — no
+	// hysteresis. The raw pool legitimately staying above threshold during a hole is expected
+	// behavior, not a condition to trigger around (owner ruling 2026-11-11: no bypass).
+	const promotable = promotableObservations(branch).observations;
+	if (poolTokens(promotable) < runtime.config.consolidateAtPoolTokens) return;
 
-	const { promote } = selectPromotionOverflow(active, runtime.config.poolTargetTokens);
+	const { promote } = selectPromotionOverflow(promotable, runtime.config.poolTargetTokens);
 	if (promote.length === 0) return;
 
 	runtime.consolidatorInFlight = true;
@@ -110,7 +198,12 @@ async function dispatchConsolidator(
 	runtime.status.workerStart("consolidator", runId);
 
 	try {
-		const prompt = buildConsolidatorPrompt(runtime.memoryRoot, promote, runtime.config.journeyTargetTokens);
+		const prompt = buildConsolidatorPrompt(
+			runtime.memoryRoot,
+			promote,
+			runtime.config.journeyTargetTokens,
+			ctx.sessionManager.getBranch(),
+		);
 		const argv = buildWorkerArgv({
 			model: runtime.config.models.consolidator,
 			sessionName: `om-consolidator-${runId}`,

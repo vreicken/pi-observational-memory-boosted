@@ -5,6 +5,7 @@ import {
 	foldLedger,
 	omissionTargetIds,
 	poolTokens,
+	promotableObservations,
 	rawTokensSinceObservationCoverage,
 	sumSessionCost,
 	unresolvedCliffs,
@@ -30,6 +31,19 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			const sinceObservation = rawTokensSinceObservationCoverage(branch);
 			const contextTokens = ctx.getContextUsage?.()?.tokens ?? null;
 			const pool = poolTokens(folded.activeObservations);
+			// Raw/promotable split (T4 display decision): the raw buffer can legitimately sit
+			// above the consolidator's drain set while an unresolved hole gates the prefix —
+			// shown explicitly, never used to gate anything.
+			const promotable = promotableObservations(branch);
+			const poolLines =
+				pool === promotable.tokens
+					? [
+						`  pool: ${pool.toLocaleString()} tok (target ${runtime.config.poolTargetTokens.toLocaleString()}, consolidate at ${runtime.config.consolidateAtPoolTokens.toLocaleString()})`,
+					]
+					: [
+						`  pool: ${pool.toLocaleString()} tok (target ${runtime.config.poolTargetTokens.toLocaleString()}, consolidate at ${runtime.config.consolidateAtPoolTokens.toLocaleString()})`,
+						`  promotable: ${promotable.tokens.toLocaleString()} tok — ${(pool - promotable.tokens).toLocaleString()} tok waits behind an unresolved coverage hole (drains at the next retry or cliff)`,
+					];
 			const topicCount = listTopics(runtime.memoryRoot).length;
 			const journey = readJourney(runtime.memoryRoot);
 			const { costUsd, runs } = sumSessionCost(ctx.sessionManager.getEntries() as Entry[]);
@@ -43,6 +57,7 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			// success flips this line automatically when its recorded marker supersedes the cliff).
 			const cliffs = unresolvedCliffs(branch);
 
+
 			const lines = [
 				`om status`,
 				`  observers in flight: ${runtime.observersInFlight.size} / ${runtime.config.observerConcurrency}`,
@@ -54,7 +69,7 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 						(cliff) =>
 							`  coverage cliff: covers ${cliff.coversUpToId} (from ${cliff.fromId ?? "start"}) — no observations; attempts exhausted; backfill available via /om:backfill`,
 					)),
-				`  pool: ${pool.toLocaleString()} tok (target ${runtime.config.poolTargetTokens.toLocaleString()}, consolidate at ${runtime.config.consolidateAtPoolTokens.toLocaleString()})`,
+				...poolLines,
 				`  evictions: ${evictions.count.toLocaleString()} entr${evictions.count === 1 ? "y" : "ies"} omitted (~${evictions.tokens.toLocaleString()} tok projected-context freed)`,
 				`  consolidator: ${runtime.consolidatorInFlight ? "running" : "idle"}`,
 				`  last compaction wait: ${runtime.lastCompactionObserverWait ?? "n/a"}`,
