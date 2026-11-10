@@ -112,12 +112,59 @@ beforeEach(() => {
 	vi.mocked(readWorkerCost).mockReturnValue(undefined);
 });
 
+type HandlerOpts = { description?: string; handler: (args: string, ctx: unknown) => Promise<void> };
+
+/** Register the command and return its handler — the user-facing entry point of AC4. */
+function registeredHandler(runtime: Runtime): { handler: HandlerOpts["handler"]; pi: Record<string, unknown> } {
+	const commands = new Map<string, HandlerOpts>();
+	const pi = { registerCommand: (name: string, options: HandlerOpts) => commands.set(name, options) };
+	registerBackfillCommand(pi as never, runtime);
+	const entry = commands.get("om:backfill");
+	if (!entry) throw new Error("om:backfill was not registered");
+	return { handler: entry.handler, pi };
+}
+
 describe("/om:backfill — target selection (MANUAL ONLY, owner decision 09/11)", () => {
 	it("registers on the pipeline", () => {
-		const commands = new Map<string, { handler: () => Promise<void> }>();
-		const pi = { registerCommand: (name: string, options: { handler: () => Promise<void> }) => commands.set(name, options) };
-		registerBackfillCommand(pi as never, new Runtime());
-		expect(commands.has("om:backfill")).toBe(true);
+		const { handler } = registeredHandler(new Runtime());
+		expect(typeof handler).toBe("function");
+	});
+
+	it("the command handler refuses while om is off and spawns nothing", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+		const notifications: Array<{ message: string; level?: string }> = [];
+		const branch = cliffBranch();
+		const { handler } = registeredHandler(new Runtime()); // enabled defaults to false
+
+		await handler("", {
+			hasUI: true,
+			ui: { notify: (message: string, level?: string) => notifications.push({ message, level }) },
+			sessionManager: { getBranch: () => branch, getEntries: () => [] },
+		});
+
+		expect(notifications).toEqual([{ message: "om is off (use /om on to enable)", level: "info" }]);
+		expect(spawnWorker).not.toHaveBeenCalled();
+	});
+
+	it("the command handler runs the manual pass once enabled (one attempt for the qualifying cliff)", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.chunkTokens = 100;
+		const branch = cliffBranch();
+		const { handler } = registeredHandler(runtime);
+
+		await handler("", {
+			hasUI: true,
+			ui: { notify: () => {} },
+			sessionManager: { getBranch: () => branch, getEntries: () => [] },
+		});
+		await runtime.whenObserversIdle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
 	});
 
 	it("does nothing when there is no unresolved cliff (or no failed attempt behind one)", async () => {
