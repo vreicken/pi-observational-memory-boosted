@@ -6,13 +6,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnWorker } from "../src/spawn/launch.js";
 
 /**
- * Test-file header note on the one deliberately unhit line left after this suite:
+ * Test-file header note on coverage of launch.ts's abort-handler SIGKILL fallback:
  *
- *  - launch.ts:98 — the SIGKILL fallback body in the abort handler, dead code
- *    under current semantics: `proc.killed` flips true the moment kill() is CALLED,
- *    so `!proc.killed` is false forever after the first SIGTERM, the 3s fallback
- *    callback never runs, and the guard line stays unhit (tracked in nocka_task
- *    e0dcef55-7be9-4b6f-9247-72a0d235e5fd).
+ *  - launch.ts:98 — the fallback body in the abort handler. Its guard is a real
+ *    liveness check (`exitCode === null && signalCode === null`, nocka_task
+ *    e0dcef55-7be9-4b6f-9247-72a0d235e5fd), so after an ignored SIGTERM the
+ *    fallback genuinely fires — covered on POSIX by the "escalates to SIGKILL"
+ *    test below. On Windows the line stays unhit and no test here can reach it:
+ *    SIGTERM is TerminateProcess on Windows, so the child is always dead well
+ *    before the +3s fallback and the guard evaluates false.
  *
  * `resolvePiBinary`'s fall-through (launch.ts:37) is NOT listed here: it is reachable
  * and covered by tests/spawn.smoke.test.ts, which drives `process.argv[1]` through
@@ -92,6 +94,29 @@ describe("spawnWorker (real subprocess)", () => {
 		// signal with code null — the same shape POSIX reports.
 		expect(res).toEqual({ code: null, signal: "SIGTERM", stderr: "" });
 	});
+
+	it.skipIf(process.platform === "win32")("escalates to SIGKILL when the child ignores SIGTERM",
+		async () => {
+			// POSIX only: on Windows SIGTERM is TerminateProcess, so a child cannot
+			// ignore it and the SIGKILL escalation branch is unreachable there. Wall
+			// clock schedules the abort; only the resulting shape is asserted.
+			const controller = new AbortController();
+			setTimeout(() => controller.abort(), 300).unref?.();
+
+			const res = await spawnWorker({
+				// Child installs a no-op SIGTERM handler and keeps running, forcing the
+				// 3s fallback past its liveness check into the SIGKILL.
+				argv: [node, "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1e6)"],
+				cwd: dir,
+				env: process.env,
+				signal: controller.signal,
+			});
+			// Total wall clock is ~3.3s (300ms abort + 3s fallback), so the explicit
+			// timeout must exceed vitest's 5s default headroom-wise.
+			expect(res).toEqual({ code: null, signal: "SIGKILL", stderr: "" });
+		},
+		10_000,
+	);
 
 	it("kills the child when the signal was already aborted before spawn", async () => {
 		const controller = new AbortController();

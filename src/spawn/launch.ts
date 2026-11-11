@@ -95,7 +95,10 @@ export function spawnWorker(opts: {
 			const kill = () => {
 				proc.kill("SIGTERM");
 				setTimeout(() => {
-					if (!proc.killed) proc.kill("SIGKILL");
+					// Liveness check, not `!proc.killed`: `killed` flips true the moment kill()
+					// is CALLED, which would make this fallback unreachable. Both exitCode and
+					// signalCode are null only while the child is genuinely still running.
+					if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
 				}, 3000).unref?.();
 			};
 			if (opts.signal.aborted) kill();
