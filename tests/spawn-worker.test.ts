@@ -1,14 +1,14 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { spawnWorker } from "../src/spawn/launch.js";
 
 /**
  * Test-file header note on coverage of launch.ts's abort-handler SIGKILL fallback:
  *
- *  - launch.ts:98 — the fallback body in the abort handler. Its guard is a real
+ *  - launch.ts:101 — the fallback body in the abort handler. Its guard is a real
  *    liveness check (`exitCode === null && signalCode === null`, nocka_task
  *    e0dcef55-7be9-4b6f-9247-72a0d235e5fd), so after an ignored SIGTERM the
  *    fallback genuinely fires — covered on POSIX by the "escalates to SIGKILL"
@@ -98,21 +98,30 @@ describe("spawnWorker (real subprocess)", () => {
 	it.skipIf(process.platform === "win32")("escalates to SIGKILL when the child ignores SIGTERM",
 		async () => {
 			// POSIX only: on Windows SIGTERM is TerminateProcess, so a child cannot
-			// ignore it and the SIGKILL escalation branch is unreachable there. Wall
-			// clock schedules the abort; only the resulting shape is asserted.
+			// ignore it and the SIGKILL escalation branch is unreachable there. The
+			// abort is held back until the child has installed its SIGTERM handler
+			// (ready-file handshake) — a fixed delay would race a slow node start and
+			// turn this into a false "died of SIGTERM" failure.
+			const ready = join(dir, "ready");
 			const controller = new AbortController();
-			setTimeout(() => controller.abort(), 300).unref?.();
 
-			const res = await spawnWorker({
+			const pending = spawnWorker({
 				// Child installs a no-op SIGTERM handler and keeps running, forcing the
 				// 3s fallback past its liveness check into the SIGKILL.
-				argv: [node, "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1e6)"],
+				argv: [
+					node,
+					"-e",
+					`process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(ready)}, ""); setInterval(() => {}, 1e6)`,
+				],
 				cwd: dir,
 				env: process.env,
 				signal: controller.signal,
 			});
-			// Total wall clock is ~3.3s (300ms abort + 3s fallback), so the explicit
-			// timeout must exceed vitest's 5s default headroom-wise.
+			await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 5000 });
+			controller.abort();
+			const res = await pending;
+			// ~3s after the abort the ignored SIGTERM escalates to SIGKILL, so the
+			// explicit timeout must exceed vitest's 5s default by a margin.
 			expect(res).toEqual({ code: null, signal: "SIGKILL", stderr: "" });
 		},
 		10_000,
