@@ -59,7 +59,7 @@ type Env = {
 	appended: Array<{ customType: string; data: unknown }>;
 };
 
-function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: string }; thinkingLevel?: string; observeFromTokens?: number }): Env {
+function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: string; contextWindow?: number }; thinkingLevel?: string; observeFromTokens?: number }): Env {
 	const runtime = new Runtime();
 	runtime.enabled = true;
 	runtime.configLoaded = true;
@@ -516,6 +516,32 @@ describe("engagement floor (observeFromTokens)", () => {
 
 		// A single 100-token chunk is a full chunkTokens backlog → one fresh dispatch.
 		expect(spawnWorker).toHaveBeenCalledTimes(1);
+	});
+
+	it("resolves the gate against the CURRENT session model's window (percent floor engages before the raw absolute)", async () => {
+		// Four 100-token chunks ≈ 400 raw tokens. Floor with a 1,000-token window =
+		// min(500 absolute, 30% × 1,000 = 300, compactLimit 750) = 300 → raw 400 is ENGAGED.
+		const branch = (): TestEntry[] => [
+			chunk("raw-1...", 400),
+			chunk("raw-2...", 400),
+			chunk("raw-3...", 400),
+			chunk("raw-4...", 400),
+		];
+		const withWindow = makeEnv({
+			branch: branch(),
+			observeFromTokens: 500,
+			model: { provider: "test", id: "windowed", contextWindow: 1_000 },
+		});
+		await withWindow.runtime.whenObserversIdle();
+		expect(spawnWorker).toHaveBeenCalled();
+
+		// Unknown window → the configured absolute 500: the same ~400 raw tokens stay DISENGAGED,
+		// byte-identical to the pre-percent clock. Without this side the test would pass even if
+		// the gate ignored observeFloor entirely.
+		vi.mocked(spawnWorker).mockClear();
+		const absoluteOnly = makeEnv({ branch: branch(), observeFromTokens: 500, model: { provider: "test", id: "windowed" } });
+		await absoluteOnly.runtime.whenObserversIdle();
+		expect(spawnWorker).not.toHaveBeenCalled();
 	});
 
 	it("the gate is stateless per boundary: a rewind dropping raw total below the floor disengages again", async () => {

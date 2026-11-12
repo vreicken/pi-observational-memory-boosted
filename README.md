@@ -169,8 +169,8 @@ observeFloor = min( observeFromTokens,       engageObserverPercent/100 × window
 - **The clamp is the honest cost of independence:** since the dials are independent, you CAN set
   `engageObserverPercent ≥ compactWindowPercent` and recreate the broken geometry — the floor
   then silently clamps to the compact limit. The structural ordering guarantee
-  `observeFloor ≤ compactLimit ≤ 75%·window` therefore holds for every config+model combination;
-  no user value combination can invert it.
+  `observeFloor ≤ compactLimit ≤ compactWindowPercent%·window` therefore holds for every
+  config+model combination; no user value combination can invert it.
 - **Defaults need zero config** (75 / 30): on ≥ ~227k windows (262k, 1M) the 68k/150k absolutes
   still dominate; on smaller windows the percents win earlier (a 128k model engages at 38.4k and
   compacts at 96k). The 30% engage default keeps ENGAGEMENT before pi's emergency line
@@ -192,7 +192,8 @@ compactAtContextTokens/compactWindowPercent`) so you can retune either side.
 
 ## Mid-cycle eviction
 
-Compaction compresses context at the `compactAtContextTokens` cutoff and nothing before it
+Compaction compresses context at the resolved compact limit
+(`min(compactAtContextTokens, compactWindowPercent% × window)`) and nothing before it
 moves. Between compactions, raw content the observers have **already fully distilled** (each
 chunk commits a `coversUpToId` watermark) rides verbatim — re-read at 0.1× cache-read price on
 every single request for the rest of the cycle. Mid-cycle eviction closes that gap **without a

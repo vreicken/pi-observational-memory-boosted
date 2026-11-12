@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { DEFAULTS, loadConfig, modelChainFor, readEnvConfig, resolveLimits } from "../src/config.js";
+import { DEFAULTS, loadConfig, modelChainFor, readEnvConfig, resolveLimits, sessionContextWindow } from "../src/config.js";
 
 let cwd: string;
 
@@ -273,5 +273,41 @@ describe("resolveLimits — the min() resolution chain", () => {
 				expect(compactLimit).toBeLessThanOrEqual((combo.compactWindowPercent / 100) * window + 1e-9);
 			}
 		}
+	});
+});
+
+describe("sessionContextWindow — the guarded window extraction every use site feeds resolveLimits", () => {
+	it("prefers the CURRENT session model's window over the live-usage window", () => {
+		expect(
+			sessionContextWindow({
+				model: { contextWindow: 128_000 },
+				getContextUsage: () => ({ contextWindow: 262_144 }),
+			}),
+		).toBe(128_000);
+	});
+
+	it("falls back to ctx.getContextUsage().contextWindow when the model carries no window", () => {
+		// The fallback path: a context whose `model` is absent (or window-less) must still resolve
+		// the percent dials from the live usage report instead of silently reverting to absolutes.
+		expect(sessionContextWindow({ getContextUsage: () => ({ contextWindow: 262_144 }) })).toBe(262_144);
+		expect(sessionContextWindow({ model: {}, getContextUsage: () => ({ contextWindow: 262_144 }) })).toBe(262_144);
+		// A degenerate model window (0/NaN) must fall THROUGH to the usage report, not stop at it.
+		expect(sessionContextWindow({ model: { contextWindow: 0 }, getContextUsage: () => ({ contextWindow: 262_144 }) })).toBe(
+			262_144,
+		);
+		expect(
+			sessionContextWindow({ model: { contextWindow: Number.NaN }, getContextUsage: () => ({ contextWindow: 262_144 }) }),
+		).toBe(262_144);
+	});
+
+	it("returns undefined when neither source yields a finite positive window (absolute-only fallback)", () => {
+		expect(sessionContextWindow(undefined)).toBeUndefined();
+		expect(sessionContextWindow({})).toBeUndefined();
+		expect(sessionContextWindow({ model: {} })).toBeUndefined();
+		expect(sessionContextWindow({ model: { contextWindow: -1 } })).toBeUndefined();
+		expect(sessionContextWindow({ model: { contextWindow: Number.POSITIVE_INFINITY } })).toBeUndefined();
+		expect(sessionContextWindow({ getContextUsage: () => undefined })).toBeUndefined();
+		expect(sessionContextWindow({ getContextUsage: () => ({}) })).toBeUndefined();
+		expect(sessionContextWindow({ getContextUsage: () => ({ contextWindow: 0 }) })).toBeUndefined();
 	});
 });

@@ -15,6 +15,8 @@ type CtxStub = {
 	ui?: { notify: (message: string, level?: "info" | "warning" | "error") => void };
 	sessionManager: { getBranch: () => unknown[] };
 	getContextUsage?: () => { tokens: number | null } | undefined;
+	/** Optional session-model window: the resolved compact limit is a percent of it. */
+	model?: { contextWindow?: number };
 };
 type TurnHandler = (event: TurnEndEvent, ctx: CtxStub) => Promise<TurnEndEventResult | void>;
 
@@ -306,6 +308,31 @@ describe("registerCompactionTrigger boundary continuation", () => {
 		expect(runtime.lastWorkerError).toBe("compaction failed: branch exploded");
 		expect(runtime.compactInFlight).toBe(false);
 		expect(harness.notifications).toEqual([]);
+	});
+});
+
+describe("registerCompactionTrigger — window-aware compact limit", () => {
+	it("fires at the RESOLVED compact limit where the raw absolute alone would not", async () => {
+		// The harness lowers the absolute to 100; restore DEFAULTS' 150k. On a 128k model the
+		// resolved limit is min(150k, 75% × 128k = 96k), so 100k live usage is due at 96k but
+		// NOT at the raw absolute — this pins that the trigger reads the resolution chain.
+		const { runtime, harness } = makeHarness({ liveTokens: 100_000, branch: [rawMessage("raw-1", "x".repeat(40))] });
+		runtime.config.compactAtContextTokens = 150_000;
+		harness.ctx.model = { contextWindow: 128_000 };
+
+		const result = await harness.turn(turnEvent({ toolResults: [rawMessage("tr-1", "result")] }), harness.ctx);
+
+		expect(result?.entries).toHaveLength(1);
+		expect((result?.entries?.[0] as { type?: string }).type).toBe("compaction");
+	});
+
+	it("keeps the raw absolute when the window is unknown (no percent clamp)", async () => {
+		const { runtime, harness } = makeHarness({ liveTokens: 100_000, branch: [rawMessage("raw-1", "x".repeat(40))] });
+		runtime.config.compactAtContextTokens = 150_000;
+		// No session model at all → resolveLimits returns the absolutes: 100k < 150k → no compaction.
+		const result = await harness.turn(turnEvent({ toolResults: [rawMessage("tr-1", "result")] }), harness.ctx);
+
+		expect(result).toBeUndefined();
 	});
 });
 
