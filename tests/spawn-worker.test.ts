@@ -25,6 +25,76 @@ import { spawnWorker } from "../src/spawn/launch.js";
 // asserted below is the real spawnWorker against a real subprocess.
 const node = process.execPath;
 
+describe("spawnWorker stdin transport (nocka_task a29adc56)", () => {
+	let dir: string;
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "om-worker-stdin-"));
+	});
+	afterEach(() => {
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	// The Windows ENAMETOOLONG regression: the kickoff payload used to ride the `-p` argv
+	// argument, and Windows' CreateProcessW caps the joined command line at 32,767 chars —
+	// a >32k payload failed to spawn at all. Piped stdin carries it fine on every platform.
+	it("delivers a >32,767-char stdin payload fully to a real child (spawn ENAMETOOLONG regression)", async () => {
+		// 200k chars: well past the argv cap, and large enough to exercise pipe backpressure.
+		const payload = "x".repeat(200_000);
+		const res = await spawnWorker({
+			// The argv itself stays tiny — chunk text must never appear in it.
+			argv: [
+				node,
+				"-e",
+				'let n=0; process.stdin.on("data",(d)=>{n+=d.length}); process.stdin.on("end",()=>{process.stderr.write("len="+n); process.exit(0)})',
+			],
+			cwd: dir,
+			env: process.env,
+			stdin: payload,
+		});
+		expect(res.code).toBe(0);
+		expect(res.stderr).toBe(`len=${payload.length}`);
+	});
+
+	it("does not crash the master when the child exits without reading stdin (EOF/EPIPE swallow)", async () => {
+		// A child that dies before reading its stdin makes the large write surface an uncaught
+		// "EOF"/"EPIPE" error event on proc.stdin — without the swallowing error listener this
+		// kills the test process. The child's own exit code is what the caller sees.
+		const res = await spawnWorker({
+			argv: [node, "-e", "process.exit(0)"],
+			cwd: dir,
+			env: process.env,
+			stdin: "y".repeat(200_000),
+		});
+		expect(res).toEqual({ code: 0, signal: null, stderr: "" });
+	});
+
+	it("does not crash the master when the child crashes without reading stdin, and surfaces its code", async () => {
+		const res = await spawnWorker({
+			argv: [node, "-e", 'process.stderr.write("boom\\n"); process.exit(7)'],
+			cwd: dir,
+			env: process.env,
+			stdin: "y".repeat(200_000),
+		});
+		expect(res).toEqual({ code: 7, signal: null, stderr: "boom\n" });
+	});
+
+	it("closes stdin (end) so a reading child sees EOF", async () => {
+		// If the pipe were left open the child would hang on its read and the run would time
+		// out; seeing "end" is the EOF proof.
+		const res = await spawnWorker({
+			argv: [
+				node,
+				"-e",
+				'process.stdin.on("data",()=>{}); process.stdin.on("end",()=>{process.stderr.write("eof"); process.exit(0)})',
+			],
+			cwd: dir,
+			env: process.env,
+			stdin: "payload",
+		});
+		expect(res).toEqual({ code: 0, signal: null, stderr: "eof" });
+	});
+});
+
 describe("spawnWorker (real subprocess)", () => {
 	let dir: string;
 	beforeEach(() => {

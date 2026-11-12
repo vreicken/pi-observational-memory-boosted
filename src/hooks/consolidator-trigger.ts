@@ -130,41 +130,51 @@ function renderBatchObservationLines(promote: Observation[], notes: Consolidator
 }
 
 /**
- * Build the consolidator's `-p` prompt: current time + current index + current journey + the
- * overflow lines. The journey is included verbatim so the consolidator updates it in place
- * (append a segment for this batch; compress the old tail only if over `journeyTargetTokens`).
- * `branch` feeds the cliff fee notes — batch metadata for observations riding over an
- * unobserved window (T4).
+ * Build the consolidator's kickoff pieces. The stdin payload carries current time + current
+ * index + current journey + the overflow lines; the instruction travels as the `-p` message.
+ * The journey is included verbatim so the consolidator updates it in place (append a segment
+ * for this batch; compress the old tail only if over `journeyTargetTokens`). `branch` feeds
+ * the cliff fee notes — batch metadata for observations riding over an unobserved window
+ * (T4).
+ *
+ * Transport: the payload goes via piped stdin, never argv — Windows' CreateProcessW caps the
+ * joined command line at 32,767 chars and the index + journey + batch realistically exceed
+ * it (spawn ENAMETOOLONG). pi trims trailing whitespace off the piped payload and joins it
+ * to the `-p` message with no separator, so the visible seam is the leading blank line on
+ * the instruction; the data blocks still land ABOVE it in the recorded message.
  */
 function buildConsolidatorPrompt(
 	memoryRoot: string,
 	promote: Observation[],
 	journeyTargetTokens: number,
 	branch: Entry[],
-): string {
+): { stdinPayload: string; instruction: string } {
 	const indexText = renderIndexFile(listTopics(memoryRoot));
 	const journeyText = readJourney(memoryRoot);
 	const journeyWords = Math.round((journeyTargetTokens * 3) / 4);
 	const obsLines = renderBatchObservationLines(promote, consolidatedBatchCoverageNotes(branch, promote));
-	return (
-		`Current local time: ${nowTimestamp()}\n\n` +
-		"You are folding the observations below into the durable topic files under .memory/. " +
-		"Use this exact time string in the `updated` front-matter of any file you write, and in any new JOURNEY.md entry.\n\n" +
-		"===== CURRENT MEMORY INDEX (generated; do not edit INDEX.md) =====\n" +
-		`${indexText}\n` +
-		"===== END MEMORY INDEX =====\n\n" +
-		"===== CURRENT JOURNEY (.memory/JOURNEY.md — the running descriptive project history) =====\n" +
-		`${journeyText ?? "(empty — no journey yet; start one)"}\n` +
-		"===== END JOURNEY =====\n\n" +
-		"===== OBSERVATIONS TO CONSOLIDATE (each line is `<timestamp-id>  <content>`) =====\n" +
-		`${obsLines}\n` +
-		"===== END OBSERVATIONS =====\n\n" +
-		"Fold every observation above into topic files (create/merge/rewrite as needed). Then update " +
-		".memory/JOURNEY.md per your instructions — keep it under ~" + journeyTargetTokens + " tokens (~" + journeyWords + " words), " +
-		"purely descriptive, no advice or next steps. Where the observation list carries a `[coverage note]` " +
-		"line, acknowledge the discontinuity in place — a JOURNEY segment or topic file drawing on observations " +
-		"from both sides of the note must not narrate across the gap it marks. Finish with a one-sentence confirmation."
-	);
+	return {
+		stdinPayload:
+			`Current local time: ${nowTimestamp()}\n\n` +
+			"You are folding the observations below into the durable topic files under .memory/. " +
+			"Use this exact time string in the `updated` front-matter of any file you write, and in any new JOURNEY.md entry.\n\n" +
+			"===== CURRENT MEMORY INDEX (generated; do not edit INDEX.md) =====\n" +
+			`${indexText}\n` +
+			"===== END MEMORY INDEX =====\n\n" +
+			"===== CURRENT JOURNEY (.memory/JOURNEY.md — the running descriptive project history) =====\n" +
+			`${journeyText ?? "(empty — no journey yet; start one)"}\n` +
+			"===== END JOURNEY =====\n\n" +
+			"===== OBSERVATIONS TO CONSOLIDATE (each line is `<timestamp-id>  <content>`) =====\n" +
+			`${obsLines}\n` +
+			"===== END OBSERVATIONS =====\n\n",
+		instruction:
+			"\n\n" +
+			"Fold every observation above into topic files (create/merge/rewrite as needed). Then update " +
+			".memory/JOURNEY.md per your instructions — keep it under ~" + journeyTargetTokens + " tokens (~" + journeyWords + " words), " +
+			"purely descriptive, no advice or next steps. Where the observation list carries a `[coverage note]` " +
+			"line, acknowledge the discontinuity in place — a JOURNEY segment or topic file drawing on observations " +
+			"from both sides of the note must not narrate across the gap it marks. Finish with a one-sentence confirmation.",
+	};
 }
 
 export function evaluateConsolidatorTrigger(pi: ExtensionAPI, runtime: Runtime, ctx: TriggerCtx): void {
@@ -210,7 +220,7 @@ async function dispatchConsolidator(
 	runtime.status.workerStart("consolidator", runId);
 
 	try {
-		const prompt = buildConsolidatorPrompt(
+		const { stdinPayload, instruction } = buildConsolidatorPrompt(
 			runtime.memoryRoot,
 			promote,
 			runtime.config.journeyTargetTokens,
@@ -219,10 +229,10 @@ async function dispatchConsolidator(
 		const argv = buildWorkerArgv({
 			model: runtime.config.models.consolidator,
 			sessionName: `om-consolidator-${runId}`,
-			kickoffPrompt: prompt,
+			kickoffPrompt: instruction,
 		});
 		const env = buildWorkerEnv("consolidator", { memoryRoot: runtime.memoryRoot, runId });
-		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, signal: controller.signal });
+		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, stdin: stdinPayload, signal: controller.signal });
 		// Capture cost before the exit-code check so a partial run's spend is still recorded.
 		recordWorkerCost(pi, runtime, ctx, "consolidator", runId);
 		if (exit.code !== 0) {

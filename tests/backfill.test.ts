@@ -198,11 +198,12 @@ describe("/om:backfill — target selection (MANUAL ONLY, owner decision 09/11)"
 		expect(argv.model).toEqual(DEFAULTS.models.observer);
 		expect(vi.mocked(buildWorkerEnv).mock.calls[0][1]).toMatchObject({ tier: "primary" });
 		// The slice covers ONLY the declared region: chunk 6 rides, chunks before raw-5... and
-		// after raw-6... do not.
-		const prompt = String((vi.mocked(spawnWorker).mock.calls[0][0] as { argv: string[] }).argv.at(-1));
-		expect(prompt).toContain("raw-6...".repeat(4));
-		expect(prompt).not.toContain("raw-5...".repeat(4));
-		expect(prompt).not.toContain("raw-7...".repeat(4));
+		// after raw-6... do not. Chunk text rides the piped stdin payload, never argv (a29adc56).
+		const spawnOpts = vi.mocked(spawnWorker).mock.calls[0][0] as { argv: string[]; stdin: string };
+		expect(spawnOpts.stdin).toContain("raw-6...".repeat(4));
+		expect(spawnOpts.stdin).not.toContain("raw-5...".repeat(4));
+		expect(spawnOpts.stdin).not.toContain("raw-7...".repeat(4));
+		expect(spawnOpts.argv.join(" ")).not.toContain("raw-6...");
 	});
 
 	it("backfills EVERY qualifying cliff in branch order, one attempt each (one attempt per invocation)", async () => {
@@ -228,11 +229,11 @@ describe("/om:backfill — target selection (MANUAL ONLY, owner decision 09/11)"
 		await env.runtime.whenObserversIdle();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(2);
-		const promptOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv.at(-1));
-		expect(promptOf(0)).toContain("raw-5...".repeat(4));
-		expect(promptOf(0)).not.toContain("raw-6...".repeat(4));
-		expect(promptOf(1)).toContain("raw-7...".repeat(4));
-		expect(promptOf(1)).not.toContain("raw-8...".repeat(4));
+		const stdinOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { stdin: string }).stdin);
+		expect(stdinOf(0)).toContain("raw-5...".repeat(4));
+		expect(stdinOf(0)).not.toContain("raw-6...".repeat(4));
+		expect(stdinOf(1)).toContain("raw-7...".repeat(4));
+		expect(stdinOf(1)).not.toContain("raw-8...".repeat(4));
 	});
 });
 

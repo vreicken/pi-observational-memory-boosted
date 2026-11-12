@@ -109,6 +109,11 @@ beforeEach(() => {
 	vi.mocked(readWorkerCost).mockReturnValue(undefined);
 });
 
+/** The spawn call's piped stdin payload — chunk text lives here now, never in argv (a29adc56). */
+function stdinOf(call: number): string {
+	return String((vi.mocked(spawnWorker).mock.calls[call][0] as { stdin: string }).stdin);
+}
+
 describe("covered-prefix dispatch watermark (T2 core)", () => {
 	it("re-dispatches a committed hole from the prefix tip even with backlog below chunkTokens", async () => {
 		// Before this task, the later-of-committed-markers watermark skipped the hole forever
@@ -125,9 +130,15 @@ describe("covered-prefix dispatch watermark (T2 core)", () => {
 		// The boundary's counters still leave room on primary → tier 1 model, chain preferred.
 		const argv = vi.mocked(buildWorkerArgv).mock.calls[0][0] as { model: { provider: string; id: string } };
 		expect(argv.model).toEqual(DEFAULTS.models.observer);
-		const prompt = String((vi.mocked(spawnWorker).mock.calls[0][0] as { argv: string[] }).argv.at(-1));
-		expect(prompt).toContain("raw-6...".repeat(4));
-		expect(prompt).not.toContain("raw-7...".repeat(4));
+		// The chunk rides the piped stdin payload; the argv carries only the operative instruction
+		// and stays far under Windows' 32,767-char CreateProcessW cap for any chunk size.
+		const spawnOpts = vi.mocked(spawnWorker).mock.calls[0][0] as { argv: string[]; stdin: string };
+		expect(spawnOpts.stdin).toContain("raw-6...".repeat(4));
+		expect(spawnOpts.stdin).not.toContain("raw-7...".repeat(4));
+		const joinedArgv = spawnOpts.argv.join(" ");
+		expect(joinedArgv).not.toContain("raw-6...");
+		expect(joinedArgv.length).toBeLessThan(32_767);
+		expect(joinedArgv).toContain("Now compress the chunk above");
 	});
 
 	it("success on the hole closes it: recorded boundary == pending boundary (positional supersession)", async () => {
@@ -260,9 +271,9 @@ describe("covered-prefix dispatch watermark (T2 core)", () => {
 		// One fresh spawn: the slice starts AFTER the terminated boundary (raw-3), never a
 		// retry of the terminal hole nor a stall of newer regions.
 		expect(spawnWorker).toHaveBeenCalledTimes(1);
-		const prompt = String((vi.mocked(spawnWorker).mock.calls[0][0] as { argv: string[] }).argv.at(-1));
-		expect(prompt).toContain("raw-3...".repeat(4));
-		expect(prompt).not.toContain("raw-2...".repeat(4));
+		const stdin = stdinOf(0);
+		expect(stdin).toContain("raw-3...".repeat(4));
+		expect(stdin).not.toContain("raw-2...".repeat(4));
 	});
 
 	it("abort exempts the bookkeeping: no pending marker, no attempt slot, no rollback", async () => {
@@ -329,11 +340,10 @@ describe("covered-prefix dispatch watermark (T2 core)", () => {
 
 		// Event 1: both holes retried, in boundary order, each slice ending on its own boundary.
 		expect(spawnWorker).toHaveBeenCalledTimes(2);
-		const promptOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv.at(-1));
-		expect(promptOf(0)).toContain("raw-2...".repeat(4));
-		expect(promptOf(0)).not.toContain("raw-3...".repeat(4));
-		expect(promptOf(1)).toContain("raw-3...".repeat(4));
-		expect(promptOf(1)).not.toContain("raw-4...".repeat(4));
+		expect(stdinOf(0)).toContain("raw-2...".repeat(4));
+		expect(stdinOf(0)).not.toContain("raw-3...".repeat(4));
+		expect(stdinOf(1)).toContain("raw-3...".repeat(4));
+		expect(stdinOf(1)).not.toContain("raw-4...".repeat(4));
 		// Both failures consumed a primary slot on their OWN boundary.
 		const pendings = env.appended.filter((a) => a.customType === "om.observations.pending").map((a) => a.data);
 		expect(pendings).toEqual([
@@ -349,8 +359,8 @@ describe("covered-prefix dispatch watermark (T2 core)", () => {
 		evaluateObserverTriggers(env.pi, env.runtime, env.ctx as never);
 		await env.runtime.whenObserversIdle();
 		expect(spawnWorker).toHaveBeenCalledTimes(2);
-		expect(promptOf(0)).toContain("raw-2...".repeat(4));
-		expect(promptOf(1)).toContain("raw-3...".repeat(4));
+		expect(stdinOf(0)).toContain("raw-2...".repeat(4));
+		expect(stdinOf(1)).toContain("raw-3...".repeat(4));
 		expect(vi.mocked(buildWorkerEnv).mock.calls.every((call) => (call[1] as { tier: string }).tier === "primary")).toBe(true);
 	});
 });
@@ -489,11 +499,10 @@ describe("engagement floor (observeFromTokens)", () => {
 		await env.runtime.whenObserversIdle();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(3);
-		const promptOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv.at(-1));
 		// First slice starts at the branch start (the pre-floor region IS observed), each
 		// slice truncates at its own chunk boundary.
-		expect(promptOf(0)).toContain("raw-1...".repeat(4));
-		expect(promptOf(0)).not.toContain("raw-2...".repeat(4));
+		expect(stdinOf(0)).toContain("raw-1...".repeat(4));
+		expect(stdinOf(0)).not.toContain("raw-2...".repeat(4));
 	});
 
 	it("engaged steady-state is byte-identical to the ungated clock (floor already crossed)", async () => {
@@ -506,8 +515,7 @@ describe("engagement floor (observeFromTokens)", () => {
 		// Same spawn count and same first-slice selection as the floor-0 baseline.
 		expect(vi.mocked(spawnWorker).mock.calls.length).toBeGreaterThan(0);
 		expect(floored.runtime.dispatchedCoversUpToId).toBe(ungated.runtime.dispatchedCoversUpToId);
-		const promptOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv.at(-1));
-		expect(promptOf(0)).toContain("raw-6...".repeat(4));
+		expect(stdinOf(0)).toContain("raw-6...".repeat(4));
 	});
 
 	it("floor 0 is today's behavior: the clock engages from the very first chunk", async () => {

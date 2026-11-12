@@ -108,10 +108,10 @@ async function settleDispatch(h: Harness): Promise<void> {
 	await vi.waitFor(() => expect(h.runtime.consolidatorInFlight).toBe(false));
 }
 
-/** The last built consolidator prompt (null when no dispatch happened in this test). */
+/** The last dispatch's piped stdin payload — consolidator data blocks ride stdin, not argv (a29adc56). */
 function lastPrompt(): string | undefined {
-	const call = vi.mocked(buildWorkerArgv).mock.calls.at(-1)?.[0];
-	return call?.kickoffPrompt as string | undefined;
+	const call = vi.mocked(spawnWorker).mock.calls.at(-1)?.[0];
+	return call?.stdin as string | undefined;
 }
 
 beforeEach(() => {
@@ -291,8 +291,10 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 		expect(postGapAt).toBeGreaterThan(noteAt);
 		expect(noteAt).toBeGreaterThan(preGapAt);
 
-		// The journey instruction rides along.
-		expect(prompt).toContain("acknowledge the discontinuity in place");
+		// The journey instruction rides along (in the `-p` instruction now — a29adc56 split the
+		// data payload onto stdin, but the instruction still lands after the data blocks).
+		const instruction = String((vi.mocked(buildWorkerArgv).mock.calls.at(-1)?.[0] as { kickoffPrompt?: string } | undefined)?.kickoffPrompt);
+		expect(instruction).toContain("acknowledge the discontinuity in place");
 	});
 
 	it("case 4b — a batch sitting entirely AFTER the window still gets the note, anchored at the head", () => {

@@ -224,9 +224,14 @@ describe("consolidator trigger", () => {
 			const argvArgs = vi.mocked(buildWorkerArgv).mock.calls.at(-1)![0];
 			expect(argvArgs.model).toEqual(harness.runtime.config.models.consolidator);
 			expect(argvArgs.sessionName).toMatch(/^om-consolidator-/);
-			// The prompt carries the overflow observation, not the one that stays in the pool.
-			expect(argvArgs.kickoffPrompt).toContain("old observation");
-			expect(argvArgs.kickoffPrompt).not.toContain("new observation");
+			// The data payload rides the piped stdin option, carrying the overflow observation but
+			// not the one that stays in the pool (a29adc56 — chunk-size payloads never enter argv,
+			// Windows' 32,767-char CreateProcessW cap); the argv `-p` carries the instruction only.
+			const spawnOpts = vi.mocked(spawnWorker).mock.calls.at(-1)![0] as { stdin: string };
+			expect(spawnOpts.stdin).toContain("old observation");
+			expect(spawnOpts.stdin).not.toContain("new observation");
+			expect(argvArgs.kickoffPrompt).toContain("Fold every observation above");
+			expect(argvArgs.kickoffPrompt).not.toContain("old observation");
 
 			expect(harness.appended).toHaveLength(1);
 			expect(harness.appended[0].customType).toBe(OM_OBSERVATIONS_DROPPED);

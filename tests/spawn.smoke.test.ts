@@ -73,7 +73,7 @@ describe("launch argv + env", () => {
 		const env = buildWorkerEnv("observer", { memoryRoot, runId: "r1" });
 		expect(env.OM_WORKER).toBe("observer");
 		expect(env.OM_RUN_ID).toBe("r1");
-		// Chunk travels as the `pi -p` prompt (recorded user message), not via env/file.
+		// Chunk travels via piped stdin (prepended to the `-p` message by pi), not via env/file/argv.
 		expect(env.OM_CHUNK_PATH).toBeUndefined();
 		expect(env.OM_RESULT_PATH).toBe(runResultPath(memoryRoot, "r1"));
 		expect(env.OM_MEMORY_DIR).toBe(memoryRoot);

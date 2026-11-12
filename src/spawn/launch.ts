@@ -37,6 +37,13 @@ export function resolvePiBinary(): { command: string; baseArgs: string[] } {
 	return { command: "pi", baseArgs: [] };
 }
 
+/**
+ * Build the worker's argv. `kickoffPrompt` is the OPERATIVE INSTRUCTION only — the large
+ * kickoff payload (conversation chunk / consolidator data blocks) travels via piped stdin
+ * (`spawnWorker`'s `stdin` option), never through argv: Windows' CreateProcessW caps the
+ * whole joined command line at 32,767 chars, and unbounded chunks exceed it by design
+ * (surface as `spawn ENAMETOOLONG`).
+ */
 export function buildWorkerArgv(opts: {
 	model: ConfiguredModel;
 	sessionName: string;
@@ -74,6 +81,8 @@ export function spawnWorker(opts: {
 	argv: string[];
 	cwd: string;
 	env: NodeJS.ProcessEnv;
+	/** Optional kickoff payload piped to the child's stdin (pi prepends it to the `-p` message). */
+	stdin?: string;
 	signal?: AbortSignal;
 }): Promise<WorkerExit> {
 	const [command, ...rest] = opts.argv;
@@ -82,8 +91,19 @@ export function spawnWorker(opts: {
 		const proc = spawn(command, rest, {
 			cwd: opts.cwd,
 			env: opts.env,
-			stdio: ["ignore", "ignore", "pipe"],
+			// stdin is piped only when there is a payload to deliver (pi reads piped stdin in
+			// every non-TTY mode); "ignore" otherwise, matching the no-payload shape.
+			stdio: [opts.stdin === undefined ? "ignore" : "pipe", "ignore", "pipe"],
 		});
+		if (opts.stdin !== undefined) {
+			// A child that exits without reading its stdin makes this large write surface an
+			// uncaught "EOF"/"EPIPE" error event on proc.stdin, which would kill the master
+			// process (verified crash hazard). Swallow it: the child's exit code/stderr already
+			// carries the failure. end() closes the pipe so a reading child sees EOF and pi
+			// does not wait forever for the payload to finish.
+			proc.stdin?.on("error", () => {});
+			proc.stdin?.end(opts.stdin);
+		}
 		let stderr = "";
 		proc.stderr?.on("data", (d: Buffer) => {
 			stderr += d.toString();
@@ -116,9 +136,10 @@ export type ObserverLaunchEnv = {
 };
 
 /**
- * Build the env a worker subprocess needs to write its result file. The chunk itself is NOT
- * passed via env/file — it is the `pi -p` prompt (recorded user message) so the run stays
- * faithfully inspectable on resume.
+ * Build the env a worker subprocess needs to write its result file. The kickoff payload is
+ * NOT passed via env/file/argv — it is piped to the worker's stdin, which pi prepends to the
+ * `-p` instruction to form the recorded user message, so the run stays faithfully inspectable
+ * on resume (decision 11).
  */
 export function buildWorkerEnv(role: "observer" | "consolidator", opts: ObserverLaunchEnv): NodeJS.ProcessEnv {
 	return {
