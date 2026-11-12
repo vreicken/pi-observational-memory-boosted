@@ -18,7 +18,7 @@ export class Runtime {
 	config: Config = { ...DEFAULTS };
 	configLoaded = false;
 
-	/** The per-session on/off gate (default OFF). Outermost guard in every handler. */
+	/** The per-session on/off gate. Outermost guard in every handler; defaults to `config.enabledByDefault` when no `om.enabled` ledger entry exists. */
 	enabled = false;
 
 	/**

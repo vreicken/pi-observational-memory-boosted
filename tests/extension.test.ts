@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -51,6 +51,12 @@ type Harness = {
 
 function gateEntry(id: string, enabled: boolean): TestEntry {
 	return unknownCustomEntry(id, OM_ENABLED, { enabled });
+}
+
+/** Point the config loader at a project `.pi/settings.json` inside the tmp cwd (cached per Runtime instance). */
+function writeProjectSettings(cwd: string, config: Record<string, unknown>): void {
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ "observational-memory": config }));
 }
 
 function handlerFor(harness: Harness, event: string): EventHandler {
@@ -131,14 +137,40 @@ describe("observationalMemory wiring", () => {
 		expect(harness.handlers.get("session_before_compact")).toHaveLength(1);
 	});
 
-	it("stays invisible with no gate entry: session_start leaves it off, /om off is a no-op", async () => {
-		const harness = makeHarness(cwd);
+	it("no gate entry: defaults to enabledByDefault (on) and /om off persists the override", async () => {
+		const harness = makeHarness(cwd, { mode: "tui" });
+		await invokeEvent(harness, "session_start");
+
+		// attach() sets the footer at session_start.
+		expect(harness.statusText).toContain("om");
+
+		await invokeCommand(harness, "om", "off");
+		expect(harness.appended).toEqual([{ customType: OM_ENABLED, data: { enabled: false } }]);
+		expect(harness.notifications).toEqual([{ message: "om disabled", level: "info" }]);
+	});
+
+	it("no gate entry: enabledByDefault false keeps it off, /om off is a no-op", async () => {
+		writeProjectSettings(cwd, { enabledByDefault: false });
+		const harness = makeHarness(cwd, { mode: "tui" });
 		await invokeEvent(harness, "session_start");
 
 		expect(harness.statusText).toHaveLength(0);
 		await invokeCommand(harness, "om", "off");
 		expect(harness.notifications).toEqual([{ message: "om already off", level: "info" }]);
 		expect(harness.appended).toHaveLength(0);
+	});
+
+	it("an explicit gate entry wins over enabledByDefault in both directions", async () => {
+		// An `off` entry overrides the on-by-default config...
+		const off = makeHarness(cwd, { mode: "tui", branch: [gateEntry("g1", false)] });
+		await invokeEvent(off, "session_start");
+		expect(off.statusText).toHaveLength(0);
+
+		// ...and an `on` entry overrides enabledByDefault false.
+		writeProjectSettings(cwd, { enabledByDefault: false });
+		const on = makeHarness(cwd, { mode: "tui", branch: [gateEntry("g2", true)] });
+		await invokeEvent(on, "session_start");
+		expect(on.statusText).toContain("om");
 	});
 
 	it("reads the newest gate entry, so a later 'off' overrides an earlier 'on'", async () => {
@@ -184,6 +216,7 @@ describe("observationalMemory wiring", () => {
 	});
 
 	it("enables the gate with /om on in rpc mode but still leaves the host UI untouched", async () => {
+		writeProjectSettings(cwd, { enabledByDefault: false });
 		const harness = makeHarness(cwd, { mode: "rpc", hasUI: true });
 		await invokeEvent(harness, "session_start");
 
@@ -194,6 +227,7 @@ describe("observationalMemory wiring", () => {
 	});
 
 	it("toggles on with /om on, refuses a redundant on, then toggles off with a bare /om", async () => {
+		writeProjectSettings(cwd, { enabledByDefault: false });
 		const harness = makeHarness(cwd, { mode: "tui" });
 		await invokeEvent(harness, "session_start");
 

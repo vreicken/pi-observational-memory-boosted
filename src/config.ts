@@ -40,6 +40,12 @@ export interface Config {
 	 * it stops as if nothing happened. Default true.
 	 */
 	resumeAfterMidRunCompaction: boolean;
+	/**
+	 * The gate's default state for sessions with no `om.enabled` ledger entry. An explicit
+	 * `/om on`/`/om off` (persisted in the ledger) always wins over this. Default true — the
+	 * extension is stable, so om runs unless a session opts out.
+	 */
+	enabledByDefault: boolean;
 	/** Power-user setting: disable all triggers (distinct from the on/off gate). */
 	passive: boolean;
 	/** Emit the NDJSON debug log. */
@@ -70,6 +76,7 @@ export const DEFAULTS: Config = {
 		observer: { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" },
 		consolidator: { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "medium" },
 	},
+	enabledByDefault: true,
 	passive: false,
 	debugLog: false,
 	evictObservedEntries: false,
@@ -130,6 +137,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	if (value.chunkOverlapTokens === 0) normalized.chunkOverlapTokens = 0;
 	if (typeof value.resumeAfterMidRunCompaction === "boolean")
 		normalized.resumeAfterMidRunCompaction = value.resumeAfterMidRunCompaction;
+	if (typeof value.enabledByDefault === "boolean") normalized.enabledByDefault = value.enabledByDefault;
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
 	if (typeof value.evictObservedEntries === "boolean") normalized.evictObservedEntries = value.evictObservedEntries;

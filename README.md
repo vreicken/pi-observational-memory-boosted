@@ -6,16 +6,19 @@ Tiered, subprocess-backed memory for pi.
 
 Parallel **observers** distill raw conversation chunks into atomic observations committed to the master's branch-local **ledger** (so memory stays correct under `/tree`); a deterministic, model-free **compaction** renders that buffer verbatim into the compaction block. A **consolidator** promotes the oldest observations into durable `.memory/<sessionId>/` topic files, bounding the buffer and giving each session its own durable, `grep`-able long-term memory (a fork seeds its memory from its parent).
 
-## On/off gate (default OFF)
+## On/off gate (default ON)
 
-The extension ships in the global extensions folder during development, so it is **gated off
-per session** and is completely invisible until you turn it on.
+The extension is installed globally (`pi install`), so it loads in every session and om runs
+**by default** (`enabledByDefault: true` in the config). `/om on`/`/om off` persists an
+explicit per-session override in the ledger; sessions with no override use the configured
+default.
 
 - `/om` — toggle for this session
 - `/om on` / `/om off` — set explicitly
 
-State persists per session in the ledger (`om.enabled`) and survives resume. When off, every
-trigger, hook, widget, and subprocess returns immediately.
+State persists per session in the ledger (`om.enabled`) and survives resume. Set
+`"enabledByDefault": false` in the `observational-memory` settings namespace to go back to
+opt-in; when off, every trigger, hook, widget, and subprocess returns immediately.
 
 ## How it works
 
@@ -111,6 +114,7 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
 ```jsonc
 {
   "observational-memory": {
+    "enabledByDefault": true,            // gate default for sessions with no /om override
     "chunkTokens": 5000,
     "chunkOverlapTokens": 0,
     "poolTargetTokens": 10000,           // buffer drains back toward this after consolidation
