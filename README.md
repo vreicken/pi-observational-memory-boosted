@@ -186,6 +186,11 @@ static-provider setups);
 - **Escape hatch:** the sugar only covers the user-scope install dir (`pi install`).
   Legacy/pnpm-global installs aren't resolved — a missing path surfaces pi's non-fatal
   `Extension path does not exist` error; use the raw absolute path instead.
+- **Bare package names only:** the sugar takes the name segment under
+  `<agent dir>/npm/node_modules/`, so write `npm:pi-commandcode-provider`, not
+  `npm:pi-commandcode-provider@0.8.2` — a version suffix is not stripped (pi's user-scope
+  install path carries no version) and would point at a directory that does not exist.
+  Pin the version with `pi install` instead.
 - **Failure diagnostics:** worker failure messages are tail-biased and drop the nonfatal
   `No models match pattern` startup warnings, so the fatal line stays visible; when it
   names a missing model/provider, the message appends a hint pointing at
