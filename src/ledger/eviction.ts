@@ -163,7 +163,14 @@ export type EvictionFlushInputs = {
 	windowTokens: number;
 	/** Live context usage (or the raw-token fallback); null → imminence guard cannot fire. */
 	contextTokens: number | null;
-	compactAtContextTokens: number;
+	/**
+	 * The RESOLVED compact limit for the current session model —
+	 * `resolveLimits(config, sessionModel).compactLimit` fed by the flush (absolute fallback
+	 * when the window is unknown, the same number the pre-percent code used). The
+	 * evict-before-compaction coupling must read the same threshold the compaction trigger
+	 * fires on, or eviction's "compaction imminent" notion diverges from the actual trigger.
+	 */
+	compactLimit: number;
 	chunkTokens: number;
 };
 
@@ -173,7 +180,7 @@ export type EvictionFlushInputs = {
  */
 export function isCompactionImminent(inputs: EvictionFlushInputs): boolean {
 	if (inputs.contextTokens == null) return false;
-	return inputs.contextTokens >= inputs.compactAtContextTokens - 2 * inputs.chunkTokens;
+	return inputs.contextTokens >= inputs.compactLimit - 2 * inputs.chunkTokens;
 }
 
 /**

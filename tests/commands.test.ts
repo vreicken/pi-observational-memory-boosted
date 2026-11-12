@@ -71,6 +71,22 @@ function commandHandler(commands: Map<string, CommandOpts>, name: string): Comma
 }
 
 describe("registerCompactCommand", () => {
+	// A non-empty block precondition: the emptiness pre-check (no covered boundary, no cliff,
+	// no journey, no map → refuse) must not fire on the ordinary compaction-path tests, so each
+	// runtime gets a temp memory root holding a JOURNEY.md. Refusal itself has its own tests.
+	function memoryRootWithJourney(runtime: Runtime): void {
+		const root = mkdtempSync(join(tmpdir(), "om-compact-"));
+		createdCompactRoots.push(root);
+		runtime.memoryRoot = join(root, ".memory", "sess-1");
+		mkdirSync(runtime.memoryRoot, { recursive: true });
+		writeFileSync(join(runtime.memoryRoot, "JOURNEY.md"), "project journey placeholder", "utf-8");
+	}
+	const createdCompactRoots: string[] = [];
+	afterEach(() => {
+		for (const root of createdCompactRoots) rmSync(root, { recursive: true, force: true });
+		createdCompactRoots.length = 0;
+	});
+
 	it("notifies and returns when om is disabled", async () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
@@ -87,6 +103,7 @@ describe("registerCompactCommand", () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
 		runtime.enabled = true;
+		memoryRootWithJourney(runtime);
 		runtime.compactInFlight = true;
 		registerCompactCommand(pi, runtime);
 		let compacted = false;
@@ -102,6 +119,7 @@ describe("registerCompactCommand", () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
 		runtime.enabled = true;
+		memoryRootWithJourney(runtime);
 		registerCompactCommand(pi, runtime);
 		let options: CompactOptions | undefined;
 		const { ctx, notifications } = makeCtx({ compact: (o) => (options = o) });
@@ -121,6 +139,7 @@ describe("registerCompactCommand", () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
 		runtime.enabled = true;
+		memoryRootWithJourney(runtime);
 		registerCompactCommand(pi, runtime);
 		let options: CompactOptions | undefined;
 		const { ctx, notifications } = makeCtx({ compact: (o) => (options = o) });
@@ -136,6 +155,7 @@ describe("registerCompactCommand", () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
 		runtime.enabled = true;
+		memoryRootWithJourney(runtime);
 		registerCompactCommand(pi, runtime);
 		let options: CompactOptions | undefined;
 		const { ctx, notifications } = makeCtx({ compact: (o) => (options = o) });
@@ -146,6 +166,37 @@ describe("registerCompactCommand", () => {
 
 		expect(runtime.compactInFlight).toBe(false);
 		expect(notifications.length).toBe(before);
+	});
+
+	it("refuses without invoking ctx.compact when the block would render empty", async () => {
+		// No covered boundary, no cliff, no journey, no map → the hook would veto after the
+		// observer wait; the command pre-checks (cheap, approximate) and refuses outright.
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		const root = mkdtempSync(join(tmpdir(), "om-compact-refuse-"));
+		createdCompactRoots.push(root);
+		runtime.memoryRoot = join(root, ".memory", "sess-1"); // empty — no journey
+		registerCompactCommand(pi, runtime);
+		let compacted = false;
+		const { ctx, notifications } = makeCtx({
+			compact: () => (compacted = true),
+			getContextUsage: () => ({ tokens: 40_000 }),
+			model: { contextWindow: 128_000 },
+		} as Partial<CtxStub>);
+
+		await commandHandler(commands, "om:compact").handler("", ctx as unknown as ExtensionCommandContext);
+
+		expect(compacted).toBe(false);
+		expect(runtime.compactInFlight).toBe(false);
+		expect(notifications).toEqual([
+			{
+				message:
+					"om: compaction blocked — no observations committed yet (context 40,000 tok / window 128,000 tok): " +
+					"lower observeFromTokens/engageObserverPercent or raise compactAtContextTokens/compactWindowPercent",
+				level: "warning",
+			},
+		]);
 	});
 });
 
@@ -457,6 +508,27 @@ describe("registerStatusCommand — engagement floor display", () => {
 		expect(report).toContain("next observer: clock disengaged — engages at 68,000 tok (58,000 to go)");
 	});
 
+	it("resolves the floor against the CURRENT session model on the status line (percent of window)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		// DEFAULTS (absolute 68k / engage 30%); a 128k model → floor min(68k, 38.4k, compactLimit 96k) = 38.4k.
+		registerStatusCommand(pi, runtime);
+		const branch: TestEntry[] = [rawMessage("u1", "x".repeat(40000))];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+			model: { contextWindow: 128_000 },
+		} as Partial<CtxStub>);
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("next observer: clock disengaged — engages at 38,400 tok (28,400 to go)");
+		// The context line shows the RESOLVED compact limit (min(150k, 75% × 128k) = 96k).
+		expect(report).toContain("context: ? / 96,000 tok");
+	});
 	it("shows the normal chunk countdown once engaged (floor 0 = today's line)", async () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();

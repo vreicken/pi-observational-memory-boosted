@@ -54,7 +54,7 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 		runtime.enabled = readGateFromLedger(branch) ?? runtime.config.enabledByDefault;
 		if (runtime.enabled) runtime.memoryRoot = ensureSessionMemory(ctx);
 		attachIfEnabled(ctx);
-		runtime.refreshFooterGauges(branch, ctx.getContextUsage?.()?.tokens ?? null);
+		runtime.refreshFooterGauges(branch, ctx.getContextUsage?.()?.tokens ?? null, ctx);
 		runtime.refreshCost(ctx.sessionManager.getEntries() as Entry[]);
 	});
 
@@ -77,7 +77,7 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 			if (next) {
 				runtime.memoryRoot = ensureSessionMemory(ctx);
 				attachIfEnabled(ctx);
-				runtime.refreshFooterGauges(ctx.sessionManager.getBranch() as Entry[], ctx.getContextUsage?.()?.tokens ?? null);
+				runtime.refreshFooterGauges(ctx.sessionManager.getBranch() as Entry[], ctx.getContextUsage?.()?.tokens ?? null, ctx);
 				runtime.refreshCost(ctx.sessionManager.getEntries() as Entry[]);
 			} else {
 				runtime.abortAllWorkers();

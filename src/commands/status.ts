@@ -14,6 +14,7 @@ import {
 } from "../ledger/index.js";
 import { listTopics, readJourney } from "../memory/paths.js";
 import { estimateStringTokens } from "../tokens.js";
+import { resolveLimits, sessionContextWindow } from "../config.js";
 import type { Runtime } from "../runtime.js";
 import { renderTimeline } from "../ui/timeline.js";
 
@@ -30,11 +31,16 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			const branch = ctx.sessionManager.getBranch() as Entry[];
 			const folded = foldLedger(branch);
 			const sinceObservation = rawTokensSinceObservationCoverage(branch);
-			// Engagement floor (observeFromTokens): while the branch's total raw tokens sit below the
-			// floor the observer clock is disengaged — this line shows the engagement countdown
-			// instead of the chunk countdown (same stateless rawTotal the footer gauge uses).
+			// Window-aware limits, resolved against the CURRENT session model — the same chain the
+			// observer trigger, footer gauges and compaction hook use, so the status display can
+			// never disagree with what the clocks actually do.
+			const { compactLimit, observeFloor } = resolveLimits(runtime.config, { contextWindow: sessionContextWindow(ctx) });
+			// Engagement floor: window-aware limit resolution against the CURRENT session model (the
+			// same chain the trigger, gauges and hook use). While the branch's total raw tokens sit
+			// below the floor the observer clock is disengaged — this line shows the engagement
+			// countdown instead of the chunk countdown (same stateless rawTotal the footer gauge uses).
 			const rawTotal = rawTokensAfterIndex(branch, -1);
-			const disengaged = rawTotal < runtime.config.observeFromTokens;
+			const disengaged = rawTotal < observeFloor;
 			const contextTokens = ctx.getContextUsage?.()?.tokens ?? null;
 			const pool = poolTokens(folded.activeObservations);
 			// Raw/promotable split (T4 display decision): the raw buffer can legitimately sit
@@ -69,7 +75,7 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`  observers in flight: ${runtime.observersInFlight.size} / ${runtime.config.observerConcurrency}`,
 				`  active observations: ${folded.activeObservations.length}`,
 				`  next observer: ${disengaged
-					? `clock disengaged — engages at ${runtime.config.observeFromTokens.toLocaleString()} tok (${(runtime.config.observeFromTokens - rawTotal).toLocaleString()} to go)`
+					? `clock disengaged — engages at ${observeFloor.toLocaleString()} tok (${(observeFloor - rawTotal).toLocaleString()} to go)`
 					: `${sinceObservation.toLocaleString()} / ${runtime.config.chunkTokens.toLocaleString()} tok`}`,
 				...(cliffs.length === 0
 					? []
@@ -83,7 +89,7 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`  last compaction wait: ${runtime.lastCompactionObserverWait ?? "n/a"}`,
 				`  topic files: ${topicCount}`,
 				`  journey: ${journey ? `~${estimateStringTokens(journey).toLocaleString()} / ${runtime.config.journeyTargetTokens.toLocaleString()} tok` : "none yet"}`,
-				`  context: ${contextTokens != null ? contextTokens.toLocaleString() : "?"} / ${runtime.config.compactAtContextTokens.toLocaleString()} tok`,
+				`  context: ${contextTokens != null ? contextTokens.toLocaleString() : "?"} / ${compactLimit.toLocaleString()} tok`,
 				`  session cost: $${costUsd.toFixed(4)} (${runs} run${runs === 1 ? "" : "s"})`,
 				runtime.lastWorkerError ? `  last error: ${runtime.lastWorkerError}` : `  last error: none`,
 				"",

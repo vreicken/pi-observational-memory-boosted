@@ -29,8 +29,24 @@ export interface Config {
 	poolTargetTokens: number;
 	/** Active-pool token count that triggers a consolidation (200% of target). */
 	consolidateAtPoolTokens: number;
-	/** Live context-window usage that triggers compaction. */
+	/** Live context-window usage that triggers compaction (the user-intent side of the min() chain). */
 	compactAtContextTokens: number;
+	/**
+	 * Compact limit as a percent OF THE CURRENT SESSION MODEL'S context window (independent dial,
+	 * NOT chained through the compact limit — owner decision 2026-11-12). The effective compact
+	 * limit is min(compactAtContextTokens, this% × window), so the knob family survives models
+	 * from 8k-class locals to 1M frontier. Percent in (0, 100]; divided by 100 at resolve time.
+	 */
+	compactWindowPercent: number;
+	/**
+	 * Observer-floor percent OF THE CURRENT SESSION MODEL'S context window (independent dial).
+	 * The effective floor is min(observeFromTokens, this% × window, compactLimit) — the clamp
+	 * against the compact limit is what preserves observeFloor ≤ compactLimit under independent
+	 * dials (a user CAN set engage% ≥ compact%; the floor silently clamps; see README). Default
+	 * 30 keeps engagement before pi's emergency line (window − reserveTokens, default 16 384)
+	 * down to ~23k windows.
+	 */
+	engageObserverPercent: number;
 	/** Verbatim raw tail kept after the cutoff; snaps to a chunk boundary. */
 	tailTokens: number;
 	/**
@@ -80,6 +96,8 @@ export const DEFAULTS: Config = {
 	poolTargetTokens: 10_000,
 	consolidateAtPoolTokens: 15_000,
 	compactAtContextTokens: 150_000,
+	compactWindowPercent: 75,
+	engageObserverPercent: 30,
 	tailTokens: 20_000,
 	journeyTargetTokens: 1_000,
 	observerConcurrency: 4,
@@ -108,6 +126,16 @@ function positiveIntegerOrUndefined(value: unknown): number | undefined {
 
 function isThinkingLevel(value: unknown): value is ModelThinkingLevel {
 	return typeof value === "string" && (THINKING_LEVEL_VALUES as readonly string[]).includes(value);
+}
+
+/**
+ * Percent validator for the window-relative dials: a finite number in (0, 100], stored as-is
+ * (divided by 100 only at resolve time — one operation per resolve). The integer validator
+ * rejects legitimate fractional percents (e.g. 37.5), so this is its own check. Junk,
+ * out-of-range or negative values fall back to DEFAULTS (the key is simply not normalized).
+ */
+function percentOrUndefined(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100 ? value : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -153,6 +181,10 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	if (value.observeFromTokens === 0) normalized.observeFromTokens = 0;
 	if (typeof value.resumeAfterMidRunCompaction === "boolean")
 		normalized.resumeAfterMidRunCompaction = value.resumeAfterMidRunCompaction;
+	const compactWindowPercent = percentOrUndefined(value.compactWindowPercent);
+	if (compactWindowPercent !== undefined) normalized.compactWindowPercent = compactWindowPercent;
+	const engageObserverPercent = percentOrUndefined(value.engageObserverPercent);
+	if (engageObserverPercent !== undefined) normalized.engageObserverPercent = engageObserverPercent;
 	if (typeof value.enabledByDefault === "boolean") normalized.enabledByDefault = value.enabledByDefault;
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
@@ -231,4 +263,75 @@ export function modelChainFor(
 	const fallback: ConfiguredModel = { provider: session.model.provider, id: session.model.id };
 	if (session.thinkingLevel) fallback.thinking = session.thinkingLevel;
 	return { preferred, fallback };
+}
+
+// ── Window-aware limits (semi-dynamic, per-model dials) ─────────────────────────────────
+
+/**
+ * Anything that can name the CURRENT session model's context window. Every use site passes its
+ * own event `ctx`: the extension context carries the full pi-ai model (`ctx.model.contextWindow`)
+ * and `ctx.getContextUsage()?.contextWindow` as a fallback. Structural — test stubs satisfy it
+ * with plain objects, and a real `ExtensionContext` satisfies it wholesale.
+ */
+export type WindowSource = {
+	model?: { contextWindow?: number } | undefined;
+	getContextUsage?: () => { contextWindow?: number } | undefined;
+};
+
+/**
+ * The current session model's context window, or `undefined` when unknown. Guarded
+ * `Number.isFinite(w) && w > 0` (virtual-model safety: a placeholder window like 0 or NaN must
+ * not clamp the dials to a degenerate limit). Falls back from the session model to the live
+ * usage report, then to `undefined` — the caller resolves absolute-only (no clamp; ordering
+ * then relies on user config, same as before the percent dials existed).
+ */
+export function sessionContextWindow(source: WindowSource | undefined | null): number | undefined {
+	const fromModel = source?.model?.contextWindow;
+	if (typeof fromModel === "number" && Number.isFinite(fromModel) && fromModel > 0) return fromModel;
+	const fromUsage = source?.getContextUsage?.()?.contextWindow;
+	if (typeof fromUsage === "number" && Number.isFinite(fromUsage) && fromUsage > 0) return fromUsage;
+	return undefined;
+}
+
+export type ResolvedLimits = {
+	/** The effective compaction threshold for the CURRENT session model. */
+	compactLimit: number;
+	/** The effective observer engagement floor for the CURRENT session model. */
+	observeFloor: number;
+};
+
+/**
+ * Semi-dynamic limit resolution: the two user-intent absolutes (`compactAtContextTokens`,
+ * `observeFromTokens`) meet two percents OF THE CURRENT SESSION MODEL's window
+ * (`compactWindowPercent`, `engageObserverPercent` — independent dials, owner decision
+ * 2026-11-12; NOT chained through the compact limit):
+ *
+ *   compactLimit  = min( compactAtContextTokens,  compactWindowPercent/100 × window )
+ *   observeFloor = min( observeFromTokens,       engageObserverPercent/100 × window,
+ *                        compactLimit )   ← clamp, ONLY because the dials are independent
+ *
+ * The clamp is the honest cost of independence: a user CAN set engage% ≥ compact% and recreate
+ * the broken geometry — the floor silently clamps to the compact limit, so the structural
+ * ordering guarantee `observeFloor ≤ compactLimit ≤ compactAtContextTokens` holds for EVERY
+ * config+model combination, no user value can invert it. (compactLimit ≤
+ * compactWindowPercent/100 × window ≤ window always holds; the percent is validated ≤ 100.)
+ *
+ * Pure and stateless: evaluated against the CURRENT session model at each use site (a few float
+ * ops on paths that already run ledger folds), so a mid-session model change is reflected at
+ * the next boundary for free — no `model_select` subscription needed. Unknown model/window →
+ * the configured absolutes only (no clamp in that case; ordering then relies on user config,
+ * same as today).
+ */
+export function resolveLimits(config: Config, sessionModel?: { contextWindow?: number } | undefined): ResolvedLimits {
+	const window = sessionModel?.contextWindow;
+	if (typeof window !== "number" || !Number.isFinite(window) || window <= 0) {
+		return { compactLimit: config.compactAtContextTokens, observeFloor: config.observeFromTokens };
+	}
+	const compactLimit = Math.min(config.compactAtContextTokens, (config.compactWindowPercent / 100) * window);
+	const observeFloor = Math.min(
+		config.observeFromTokens,
+		(config.engageObserverPercent / 100) * window,
+		compactLimit,
+	);
+	return { compactLimit, observeFloor };
 }

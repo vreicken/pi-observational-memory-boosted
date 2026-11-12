@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -26,6 +26,9 @@ type CtxStub = {
 	/** Absent on a headless context (ctx.hasUI false) — the hook must not need it. */
 	ui?: { notify: (message: string, level?: "info" | "warning" | "error") => void };
 	sessionManager?: { getBranch: () => unknown[] };
+	/** Optional window sources for the veto warning's best-effort figures. */
+	getContextUsage?: () => { tokens: number | null } | undefined;
+	model?: { contextWindow?: number };
 };
 type HookHandler = (event: SessionBeforeCompactEvent, ctx: CtxStub) => Promise<unknown>;
 
@@ -238,6 +241,12 @@ describe("registerCompactionHook", () => {
 		];
 		const harness = makeHarness({ branch });
 		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
+		// The ghost chunk is excluded from the projection, so with no journey on disk the rendered
+		// block would be EMPTY — the hook's survival fallback (pi-initiated, non-manual reason)
+		// now defers to pi's own summarizer instead of returning the "" block. The ghost-fallback
+		// snap behavior itself is pinned with a journey present so the block is non-empty.
+		mkdirSync(harness.runtime.memoryRoot, { recursive: true });
+		writeFileSync(join(harness.runtime.memoryRoot, "JOURNEY.md"), "project journey placeholder", "utf-8");
 
 		const result = (await harness.handler(
 			{ ...event(branch), preparation: { firstKeptEntryId: "raw-3", tokensBefore: 100 } } as unknown as SessionBeforeCompactEvent,
@@ -519,3 +528,82 @@ describe("cliff declaration at compaction preparation (T3 AC2: declare-then-snap
 		expect(result.compaction.firstKeptEntryId).toBe("raw-6");
 	});
 });
+
+describe("registerCompactionHook — empty-block guard (veto / survival fallback)", () => {
+	let root: string;
+
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), "om-hook-empty-"));
+	});
+	afterEach(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	/** A branch with nothing to render: no observations, no cliffs — and no journey/map on disk. */
+	function bareBranch(): TestEntry[] {
+		return [rawMessage("raw-1", body), rawMessage("raw-2", body), rawMessage("raw-3", body)];
+	}
+
+	function eventWithReason(branch: TestEntry[], reason: "manual" | "threshold" | "overflow"): SessionBeforeCompactEvent {
+		return {
+			...event(branch),
+			reason,
+		} as unknown as SessionBeforeCompactEvent;
+	}
+
+	it("vetoes a MANUAL compaction with an empty block: { cancel: true } + warning naming both knob families", async () => {
+		const harness = makeHarness({ branch: bareBranch() });
+		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
+		harness.ctx.getContextUsage = () => ({ tokens: 40_000 });
+		harness.ctx.model = { contextWindow: 1_000_000 };
+
+		const result = await harness.handler(eventWithReason(bareBranch(), "manual"), harness.ctx);
+
+		expect(result).toEqual({ cancel: true });
+		// The wait notify (unstable snap on a boundary-less branch) fires first; the warning is last.
+		expect(harness.notifications.at(-1)).toEqual({
+			message:
+				"om: compaction blocked — no observations committed yet (context 40,000 tok / window 1,000,000 tok): " +
+				"lower observeFromTokens/engageObserverPercent or raise compactAtContextTokens/compactWindowPercent",
+			level: "warning",
+		});
+	});
+
+	it("renders the veto warning with ? for absent usage/window figures", async () => {
+		const harness = makeHarness({ branch: bareBranch() });
+		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
+
+		await harness.handler(eventWithReason(bareBranch(), "manual"), harness.ctx);
+
+		expect(harness.notifications.at(-1)!.message).toContain("(context ? tok / window ? tok)");
+	});
+
+	it("NEVER vetoes a pi-initiated compaction (threshold): survival fallback defers to pi's summarizer", async () => {
+		// pi-initiated compactions are survival-tier by construction (pi fires them only within
+		// reserveTokens of the window); cancelling one kills the run — no compaction appended,
+		// no retry scheduled. An empty OM block must not replace pi's summary either: return
+		// undefined so pi's own summarizer runs.
+		const harness = makeHarness({ branch: bareBranch() });
+		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
+
+		for (const reason of ["threshold", "overflow"] as const) {
+			const result = await harness.handler(eventWithReason(bareBranch(), reason), harness.ctx);
+			expect(result).toBeUndefined();
+		}
+		// Only the wait notify fires (boundary-less branch → unstable snap); NO veto warning.
+		expect(harness.notifications.filter((n) => n.level === "warning")).toEqual([]);
+	});
+
+	it("returns the compaction for a MANUAL compaction with a non-empty block (veto only when empty)", async () => {
+		const harness = makeHarness();
+		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
+		harness.runtime.config.tailTokens = 20; // skip the observer wait — the block renders immediately
+
+		const result = (await harness.handler(eventWithReason(branchFixture(), "manual"), harness.ctx)) as {
+			compaction: { summary: string };
+		};
+
+		expect(result.compaction.summary).toContain("early");
+		expect(harness.notifications).toEqual([]);
+	});
+})

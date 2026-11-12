@@ -51,6 +51,8 @@ type CtxStub = {
 	ui: { notify: (message: string, level?: "info" | "warning" | "error") => void };
 	sessionManager: { getBranch: () => unknown[] };
 	getContextUsage?: () => { tokens: number | null } | undefined;
+	/** Optional session-model window for the resolved compactLimit in the imminence guard. */
+	model?: { contextWindow?: number };
 };
 type BoundaryHandler = (
 	event: TurnEndEvent,
@@ -116,6 +118,8 @@ describe("registerEvictionFlush", () => {
 		branch?: TestEntry[];
 		liveTokens?: number | null | undefined;
 		compactAtContextTokens?: number;
+		/** Session-model window fed to the ctx stub (resolved compactLimit for the imminence guard). */
+		sessionModelContextWindow?: number;
 		chunkTokens?: number;
 		tailTokens?: number;
 	}): { runtime: Runtime; turn: BoundaryHandler[]; settle: BoundaryHandler[]; notifications: Notification[]; ctx: CtxStub } {
@@ -150,6 +154,7 @@ describe("registerEvictionFlush", () => {
 			ui: { notify: (message, level) => notifications.push({ message, level }) },
 			sessionManager: { getBranch: () => opts.branch ?? [] },
 			getContextUsage: () => (opts.liveTokens === undefined ? undefined : { tokens: opts.liveTokens ?? null }),
+		model: opts.sessionModelContextWindow === undefined ? undefined : { contextWindow: opts.sessionModelContextWindow },
 		};
 		if (turn.length === 0 || settle.length === 0) throw new Error("eviction handlers were not registered");
 		return { runtime, turn, settle, notifications, ctx };
@@ -198,6 +203,33 @@ describe("registerEvictionFlush", () => {
 		const entries = turn[0](turnEvent(), ctx)?.entries ?? [];
 		expect(entries.map((entry) => (entry as { targetId?: string }).targetId)).toEqual(["u1", "a1", "r1"]);
 	});
+it("feeds the RESOLVED compactLimit into the imminence guard (window-aware, not the raw absolute)", () => {
+	// The resolved limit is min(absolute, percent × window) — with a 128k model and a 200k
+	// absolute it is 96k, so the ACTUAL compaction trigger now fires at 96k and eviction's
+	// imminence notion must follow: 95k live is imminent against the resolved limit (the
+	// trigger would fire soon after) but NOT against the raw absolute.
+	const { runtime, turn, ctx } = makeHarness({
+		branch: observedBranch(),
+		compactAtContextTokens: 200_000,
+		chunkTokens: 1_000,
+		liveTokens: 95_000,
+		sessionModelContextWindow: 128_000,
+	});
+	runtime.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
+	expect(turn[0](turnEvent(), ctx)).toBeUndefined();
+	expect(runtime.pendingEvictions).toHaveLength(0);
+
+	// Unknown window → the absolute: the same live usage is NOT imminent and the span flushes.
+	const { runtime: rt2, turn: turn2, ctx: ctx2 } = makeHarness({
+		branch: observedBranch(),
+		compactAtContextTokens: 200_000,
+		chunkTokens: 1_000,
+		liveTokens: 95_000,
+	});
+	rt2.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
+	const flushed = turn2[0](turnEvent(), ctx2)?.entries ?? [];
+	expect(flushed.map((entry) => (entry as { targetId?: string }).targetId)).toEqual(["u1", "a1", "r1"]);
+});
 
 	it("chains context_edit omission drafts after the accumulated boundary entries on turn_end", async () => {
 		const branch = observedBranch();

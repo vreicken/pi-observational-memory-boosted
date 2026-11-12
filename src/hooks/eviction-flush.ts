@@ -25,6 +25,7 @@ import type {
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { confirmedEvictionSpans, filterEvictableSpans, omissionTargetIds, rawTokensSinceLastCompaction, spanEvictionDrafts, type EvictionSpan, type Entry } from "../ledger/index.js";
+import { resolveLimits, sessionContextWindow } from "../config.js";
 import type { Runtime } from "../runtime.js";
 
 type FlushContext = ExtensionContext & {
@@ -58,12 +59,17 @@ export function evaluateEvictionFlush(
 	// nothing accumulates when a guard rejects them. A rejected span simply stays verbatim
 	// until the compaction fold — deferred savings, never unsafety.
 	const pending = runtime.pendingEvictions.splice(0);
+	// The imminence guard is fed the RESOLVED compact limit (window-aware), not the raw
+	// absolute — otherwise eviction's "compaction is imminent" notion diverges from the actual
+	// compaction trigger once the percent dials exist. Unknown model/window → the absolute
+	// (resolveLimits' fallback), the same number the pre-percent code used.
+	const { compactLimit } = resolveLimits(runtime.config, { contextWindow: sessionContextWindow(ctx) });
 	const spans = filterEvictableSpans(branch, pending, {
 		minTokens: runtime.config.evictionMinTokens,
 		tailTokens: runtime.config.tailTokens,
 		windowTokens: runtime.config.evictionWindowTokens,
 		contextTokens,
-		compactAtContextTokens: runtime.config.compactAtContextTokens,
+		compactLimit,
 		chunkTokens: runtime.config.chunkTokens,
 	});
 

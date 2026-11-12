@@ -1,5 +1,5 @@
 import type { AgentStartEvent, ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent";
-import { modelChainFor, type ConfiguredModel } from "../config.js";
+import { modelChainFor, resolveLimits, sessionContextWindow, type ConfiguredModel } from "../config.js";
 import { assignObservationTimestamps } from "../ids.js";
 import {
 	coveredPrefix,
@@ -30,7 +30,6 @@ type TriggerCtx = {
 	hasUI: boolean;
 	ui?: { notify: (message: string, level?: "info" | "warning" | "error") => void };
 	sessionManager: { getBranch: () => Entry[]; getEntries: () => Entry[] };
-	getContextUsage?: () => { tokens: number | null } | undefined;
 	/**
 	 * Snapshot of the master session's current model, taken at the boundary event (before this
 	 * task's first await) so the tier-2 fallback binds to the boundary's model, not the run's
@@ -38,9 +37,15 @@ type TriggerCtx = {
 	 * never exceed the session's, because the fallback model IS the model generating the very
 	 * chunks being observed. Absent (`undefined`) when the session has no model.
 	 */
-	model?: ConfiguredModel;
+	model?: ConfiguredModel & { contextWindow?: number };
 	/** Snapshot of the master session's thinking level; inherited unchanged by the tier-2 model. */
 	thinkingLevel?: ConfiguredModel["thinking"];
+	/**
+	 * Live context-usage accessor. `contextWindow` rides along when the runtime exposes it: it is
+	 * the fallback window source for the window-aware limit resolution (the primary is
+	 * `model.contextWindow`, above).
+	 */
+	getContextUsage?: () => { tokens: number | null; contextWindow?: number } | undefined;
 };
 
 let runCounter = 0;
@@ -154,20 +159,23 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 	const ui = ctx.ui;
 	const sessionManager = ctx.sessionManager;
 
-	// Engagement floor (observeFromTokens): while the branch's TOTAL raw tokens sit below the
-	// floor the observer clock is OFF entirely — no fresh-region dispatch AND no hole
+	// Engagement floor (observeFromTokens × engageObserverPercent, clamped to the compact limit):
+	// the RESOLVED floor for the CURRENT session model gates the clock here — not the raw
+	// absolute. While the branch's TOTAL raw tokens sit below the floor the observer clock is
+	// OFF entirely — no fresh-region dispatch AND no hole
 	// re-dispatch (a pre-floor pending hole waits for the engagement pass; the crossing pass
 	// selects it naturally from the first unobserved slice, and its pending markers and pacing
 	// are untouched). Stateless per boundary: pi never deletes raw entries (compaction keeps
 	// the whole raw history), so the total grows monotonically — once crossed, crossed for
 	// good, no durable state, resume-safe. A /tree rewind that drops the total below the floor
 	// disengages again, and coverage/pendings rewind with the branch, so nothing is stranded.
-	// Default 0: a non-negative total is never < 0 → byte-identical to the ungated clock.
+	// Unknown model/window → the raw absolute (no percent clamp), same as before the dials.
 	// Manual paths (/om:backfill, /om:compact, /om:consolidate) never pass through here and
 	// are deliberately NOT floored.
-	if (rawTokensAfterIndex(sessionManager.getBranch(), -1) < runtime.config.observeFromTokens) {
+	const { observeFloor } = resolveLimits(runtime.config, { contextWindow: sessionContextWindow(ctx) });
+	if (rawTokensAfterIndex(sessionManager.getBranch(), -1) < observeFloor) {
 		// Still refresh the gauges so the footer renders the engagement countdown while idle.
-		runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
+		runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null, ctx);
 		return;
 	}
 
@@ -224,7 +232,7 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 	}
 
 	if (startToastLines.length > 0) ui?.notify(startToastLines.join("\n"), "info");
-	runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
+	runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null, ctx);
 }
 
 export async function dispatchObserver(
@@ -329,7 +337,7 @@ export async function dispatchObserver(
 				bookkeepFailedAttempt(pi, runtime, ctx, controller, coversUpToId, startAnchorId, tier, "empty");
 			}
 		}
-		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
+		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null, ctx);
 		if (ctx.hasUI && ctx.ui) {
 			// Route through the coalescer: if another observer finishes in the same
 			// tick its line joins this one in a single multi-line notify call.

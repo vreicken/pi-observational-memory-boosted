@@ -43,10 +43,11 @@ consolidator draining the oldest observations into durable per-session memory fi
   cut a fixed-token slice and fire an observer subprocess. Observers are embarrassingly
   parallel pure mappers (capped by `observerConcurrency`); each commits its own
   `coversUpToId` watermark, so out-of-order completion is fine. An engagement floor
-  (`observeFromTokens`) keeps the clock fully idle until raw history crosses it — crossing
+  (`observeFromTokens` × `engageObserverPercent`, see [Window-aware limits](#window-aware-limits))
+  keeps the clock fully idle until raw history crosses it — crossing
   observes the whole pre-floor backlog from the first unobserved slice, so short sessions
-  pay for no observers at all; keep the floor well below `compactAtContextTokens`
-  (engage ~60–80k, compact at 150k) so observers drain the backlog before the first
+  pay for no observers at all; keep the floor well below the compact limit
+  (engage ~68k, compact at 150k on big windows) so observers drain the backlog before the first
   compaction.
 - **Observation** = `{ timestamp, content, tokenCount }`. The precise event-`timestamp`
   doubles as the id; the orchestrator re-derives a unique, second-resolution id at commit
@@ -122,7 +123,9 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "enabledByDefault": true,            // gate default for sessions with no /om override
     "chunkTokens": 5000,
     "chunkOverlapTokens": 0,
-    "observeFromTokens": 68000,         // raw-history floor the observer clock engages at (0 = observe from the first chunk); keep well below compactAtContextTokens
+    "observeFromTokens": 68000,         // raw-history floor the observer clock engages at (0 = observe from the first chunk); keep well below the compact limit
+    "compactWindowPercent": 75,          // compact limit also as a % OF THE MODEL WINDOW (min() with compactAtContextTokens)
+    "engageObserverPercent": 30,         // engagement floor also as a % OF THE MODEL WINDOW (min() with observeFromTokens, clamped to the compact limit)
     "poolTargetTokens": 10000,           // buffer drains back toward this after consolidation
     "consolidateAtPoolTokens": 20000,    // pool size that triggers a consolidation (200% of target)
     "compactAtContextTokens": 100000,    // tune per model
@@ -144,6 +147,48 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
 
 `PI_OM_PASSIVE=1` forces `passive` (disables all triggers) for clean `/tree` testing.
 `passive` is a power-user setting distinct from the on/off gate.
+
+## Window-aware limits
+
+The two dial families — the observer engagement floor and the compaction threshold — resolve
+through a `min()` chain against the **current session model's context window**, re-evaluated at
+every use site (observer trigger, compaction trigger, compaction hook, footer gauges,
+`/om:status`, eviction flush). Stateless, so a mid-session model change is respected at the next
+boundary automatically:
+
+```
+compactLimit  = min( compactAtContextTokens,  compactWindowPercent/100 × window )
+observeFloor = min( observeFromTokens,       engageObserverPercent/100 × window,
+                     compactLimit )   ← clamp
+```
+
+- **Independent dials.** Both percents are OF THE MODEL WINDOW — you map the layers directly
+  against your own view of window size ("1M window → compact 75%, engage 30%"). They are NOT
+  chained through the compact limit; the consolidator is independent too (its clock is
+  pool-denominated and has no window term).
+- **The clamp is the honest cost of independence:** since the dials are independent, you CAN set
+  `engageObserverPercent ≥ compactWindowPercent` and recreate the broken geometry — the floor
+  then silently clamps to the compact limit. The structural ordering guarantee
+  `observeFloor ≤ compactLimit ≤ 75%·window` therefore holds for every config+model combination;
+  no user value combination can invert it.
+- **Defaults need zero config** (75 / 30): on ≥ ~227k windows (262k, 1M) the 68k/150k absolutes
+  still dominate; on smaller windows the percents win earlier (a 128k model engages at 38.4k and
+  compacts at 96k). The 30% engage default keeps ENGAGEMENT before pi's emergency line
+  (window − `reserveTokens`, default 16 384) down to ~23k windows, and a full chunk
+  dispatched-and-committed down to ~38k.
+- **Unknown model/window** (e.g. some virtual models) → the configured absolute values only, no
+  clamp — ordering then relies on your config, exactly as before the percent dials existed.
+
+**Honest limitation.** The absolute knobs (`tailTokens` 20k, `chunkTokens` 10k, pool targets) do
+not scale with the window. With the default percents the FULL pipeline (floor engaged + a chunk
+dispatched and committed) fits before pi's emergency line only on windows above ~38k; below ~23k
+even ENGAGEMENT lands after pi's line. Those are not supported targets for the full pipeline.
+The survival fallback keeps them non-fatal: if a compaction fires while the rendered memory
+block is still empty (nothing observed yet), a pi-initiated compaction falls back to pi's own
+summary instead of an empty block, and a MANUAL compaction (`/compact`, `/om:compact`) is vetoed
+with a warning naming both knob families
+(`lower observeFromTokens/engageObserverPercent or raise
+compactAtContextTokens/compactWindowPercent`) so you can retune either side.
 
 ## Mid-cycle eviction
 

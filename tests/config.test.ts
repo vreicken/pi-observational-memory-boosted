@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { DEFAULTS, loadConfig, modelChainFor, readEnvConfig } from "../src/config.js";
+import { DEFAULTS, loadConfig, modelChainFor, readEnvConfig, resolveLimits } from "../src/config.js";
 
 let cwd: string;
 
@@ -162,5 +162,116 @@ describe("loadConfig — observeFromTokens (engagement floor)", () => {
 		expect(loadConfig(cwd).observeFromTokens).toBe(68_000);
 		writeSettings({ observeFromTokens: "80k" });
 		expect(loadConfig(cwd).observeFromTokens).toBe(68_000);
+	});
+});
+
+describe("window-aware percent keys (compactWindowPercent / engageObserverPercent)", () => {
+	it("defaults need zero config: compact 75% and engage 30% of the model window", () => {
+		expect(DEFAULTS.compactWindowPercent).toBe(75);
+		expect(DEFAULTS.engageObserverPercent).toBe(30);
+		const config = loadConfig(cwd);
+		expect(config.compactWindowPercent).toBe(75);
+		expect(config.engageObserverPercent).toBe(30);
+	});
+
+	it("accepts fractional percents in (0, 100] — the integer validator rejects them by design", () => {
+		writeSettings({ compactWindowPercent: 37.5, engageObserverPercent: 12.5 });
+		const config = loadConfig(cwd);
+		expect(config.compactWindowPercent).toBe(37.5);
+		expect(config.engageObserverPercent).toBe(12.5);
+		writeSettings({ compactWindowPercent: 100 });
+		expect(loadConfig(cwd).compactWindowPercent).toBe(100);
+	});
+
+	it("ignores junk / out-of-range / non-finite percents — they fall back to DEFAULTS, never coerce", () => {
+		for (const junk of [0, -10, 101, Number.POSITIVE_INFINITY, "75", null]) {
+			writeSettings({ compactWindowPercent: junk as never });
+			expect(loadConfig(cwd).compactWindowPercent).toBe(DEFAULTS.compactWindowPercent);
+			writeSettings({ engageObserverPercent: junk as never });
+			expect(loadConfig(cwd).engageObserverPercent).toBe(DEFAULTS.engageObserverPercent);
+		}
+	});
+});
+
+describe("resolveLimits — the min() resolution chain", () => {
+	const config = DEFAULTS; // absolute 68k floor / 150k compact; percents 30 / 75
+
+	it("resolves percents of the window and divides by 100 exactly once", () => {
+		// 1M window: absolutes win (150k > 750k? no — 750k > 150k → absolute wins) → 150k / 68k.
+		expect(resolveLimits(config, { contextWindow: 1_000_000 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+		// 128k window: percents win → 96k compact / 38.4k floor.
+		expect(resolveLimits(config, { contextWindow: 128_000 })).toEqual({ compactLimit: 96_000, observeFloor: 38_400 });
+	});
+
+	it("clamps the floor to the compact limit when engage% ≥ compact% (independent dials, owner decision)", () => {
+		// engage 90% ≥ compact 75% would recreate the broken geometry; the clamp preserves
+		// observeFloor ≤ compactLimit for EVERY config+model combination.
+		const limits = resolveLimits(
+			{ ...config, observeFromTokens: 200_000, compactWindowPercent: 75, engageObserverPercent: 90 },
+			{ contextWindow: 100_000 },
+		);
+		expect(limits.compactLimit).toBe(75_000);
+		expect(limits.observeFloor).toBe(75_000);
+		expect(limits.observeFloor).toBeLessThanOrEqual(limits.compactLimit);
+		// Even a huge absolute floor cannot invert the ordering (engage% 100 so only the
+		// absolutes and the clamp compete).
+		const inverted = resolveLimits(
+			{ ...config, observeFromTokens: 500_000, compactAtContextTokens: 400_000, engageObserverPercent: 100 },
+			{ contextWindow: 1_000_000 },
+		);
+		expect(inverted.compactLimit).toBe(400_000);
+		expect(inverted.observeFloor).toBe(400_000);
+	});
+
+	it("keeps the user-intent absolutes as the min() sides", () => {
+		// A tiny percent vs a big absolute: the absolute wins when smaller.
+		expect(
+			resolveLimits({ ...config, compactWindowPercent: 10, compactAtContextTokens: 500 }, { contextWindow: 1_000_000 })
+				.compactLimit,
+		).toBe(500);
+		expect(
+			resolveLimits({ ...config, engageObserverPercent: 5, observeFromTokens: 10 }, { contextWindow: 1_000_000 })
+				.observeFloor,
+		).toBe(10);
+	});
+
+	it("observeFromTokens: 0 still disables the floor (min(0, …) = 0 → ungated clock)", () => {
+		expect(resolveLimits({ ...config, observeFromTokens: 0 }, { contextWindow: 128_000 }).observeFloor).toBe(0);
+	});
+
+	it("falls back to the configured absolutes when the model or its window is unknown (no clamp)", () => {
+		expect(resolveLimits(config, undefined)).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+		expect(resolveLimits(config, {})).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+		// Virtual-model safety: a degenerate window (0 / negative / NaN) must not clamp the dials.
+		expect(resolveLimits(config, { contextWindow: 0 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+		expect(resolveLimits(config, { contextWindow: -5 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+		expect(resolveLimits(config, { contextWindow: Number.NaN })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+	});
+
+	it("re-resolves against the CURRENT model (stateless — a mid-session model change is respected)", () => {
+		const frontier = resolveLimits(config, { contextWindow: 1_000_000 });
+		const local = resolveLimits(config, { contextWindow: 128_000 });
+		// Same config, different model → different limits, computed fresh at each use site.
+		expect(frontier.compactLimit).toBe(150_000);
+		expect(local.compactLimit).toBe(96_000);
+		expect(local.observeFloor).toBeLessThan(frontier.observeFloor);
+	});
+
+	it("holds the structural ordering observeFloor ≤ compactLimit ≤ compactAtContextTokens under random-ish combos", () => {
+		const windows = [8_192, 16_384, 32_000, 128_000, 262_144, 1_000_000];
+		const combos = [
+			{ compactAtContextTokens: 150_000, observeFromTokens: 68_000, compactWindowPercent: 75, engageObserverPercent: 30 },
+			{ compactAtContextTokens: 40_000, observeFromTokens: 68_000, compactWindowPercent: 75, engageObserverPercent: 30 },
+			{ compactAtContextTokens: 150_000, observeFromTokens: 0, compactWindowPercent: 25, engageObserverPercent: 100 },
+			{ compactAtContextTokens: 20_000, observeFromTokens: 100_000, compactWindowPercent: 100, engageObserverPercent: 100 },
+		];
+		for (const combo of combos) {
+			for (const window of windows) {
+				const { compactLimit, observeFloor } = resolveLimits({ ...DEFAULTS, ...combo }, { contextWindow: window });
+				expect(observeFloor).toBeLessThanOrEqual(compactLimit);
+				expect(compactLimit).toBeLessThanOrEqual(combo.compactAtContextTokens);
+				expect(compactLimit).toBeLessThanOrEqual((combo.compactWindowPercent / 100) * window + 1e-9);
+			}
+		}
 	});
 });

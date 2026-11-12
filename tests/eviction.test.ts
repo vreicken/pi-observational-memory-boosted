@@ -46,7 +46,7 @@ const BASE_INPUTS: EvictionFlushInputs = {
 	tailTokens: 0,
 	windowTokens: 100_000,
 	contextTokens: null,
-	compactAtContextTokens: 1000,
+	compactLimit: 1000,
 	chunkTokens: 10_000,
 };
 
@@ -178,7 +178,7 @@ describe("isEditableContextTarget", () => {
 
 describe("isCompactionImminent", () => {
 	it("fires at-or-inside two chunks of the compaction threshold and stays silent below it", () => {
-		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, compactAtContextTokens: 100_000, chunkTokens: 10_000 };
+		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, compactLimit: 100_000, chunkTokens: 10_000 };
 		expect(isCompactionImminent({ ...inputs, contextTokens: 79_999 })).toBe(false);
 		expect(isCompactionImminent({ ...inputs, contextTokens: 80_000 })).toBe(true);
 		expect(isCompactionImminent({ ...inputs, contextTokens: null })).toBe(false);
@@ -283,7 +283,7 @@ describe("filterEvictableSpans", () => {
 		const kept = filterEvictableSpans(branch, [span(["u1", "a1", "r1"], branch)], {
 			...BASE_INPUTS,
 			contextTokens: 99_000,
-			compactAtContextTokens: 100_000,
+			compactLimit: 100_000,
 		});
 		expect(kept).toEqual([]);
 	});

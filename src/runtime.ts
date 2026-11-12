@@ -1,4 +1,4 @@
-import { type Config, DEFAULTS, loadConfig } from "./config.js";
+import { type Config, DEFAULTS, loadConfig, resolveLimits, sessionContextWindow, type WindowSource } from "./config.js";
 import {
 	coveredPrefix,
 	poolTokens,
@@ -144,23 +144,33 @@ export class Runtime {
 		this.configLoaded = true;
 	}
 
-	/** Recompute the live footer gauges (next-observer + pool + context) from the current branch. */
-	refreshFooterGauges(branch: Entry[], contextTokens?: number | null): void {
+	/**
+	 * Recompute the live footer gauges (next-observer + pool + context) from the current branch.
+	 *
+	 * `windowSource` (typically the boundary event's `ctx`) feeds the window-aware limit
+	 * resolution: the disengaged countdown compares against the RESOLVED floor
+	 * (min(observeFromTokens, engageObserverPercent × window, compactLimit)) and the context
+	 * gauge's max is the RESOLVED compact limit, not the raw absolute. Unknown model/window →
+	 * the configured absolutes, byte-identical to the pre-percent behavior.
+	 */
+	refreshFooterGauges(branch: Entry[], contextTokens?: number | null, windowSource?: WindowSource): void {
 		if (!this.enabled) return;
-		// Engagement floor (observeFromTokens): while the branch's TOTAL raw tokens sit below the
-		// floor the observer clock is disengaged — the "next observer" gauge renders the engagement
-		// countdown (raw total → floor) instead of the chunk countdown from the covered-prefix tip.
+		// Engagement floor (observeFromTokens × engageObserverPercent, clamped to the compact
+		// limit): while the branch's TOTAL raw tokens sit below the resolved floor the observer
+		// clock is disengaged — the "next observer" gauge renders the engagement countdown (raw
+		// total → floor) instead of the chunk countdown from the covered-prefix tip.
 		// This decision lives HERE, not in the callers: refreshFooterGauges runs from every path
 		// (session_start, /om on, the trigger's idle path, a finished observer) and all of them must
 		// render the disengaged countdown. Same stateless reasoning as the dispatch gate: raw totals
 		// only grow (pi never deletes raw entries), so once crossed the gauge never returns to the
 		// countdown; a /tree rewind that drops the total below the floor disengages the display again
 		// with the branch.
+		const { compactLimit, observeFloor } = resolveLimits(this.config, { contextWindow: sessionContextWindow(windowSource) });
 		const rawTotal = rawTokensAfterIndex(branch, -1);
-		if (rawTotal < this.config.observeFromTokens) {
+		if (rawTotal < observeFloor) {
 			this.status.setGauges({
 				nextValue: rawTotal,
-				nextMax: this.config.observeFromTokens,
+				nextMax: observeFloor,
 				// The pool gauge is the consolidator CLOCK (T4): it reflects the PROMOTABLE pool —
 				// the trigger's actual input — so a raw buffer ballooning behind an unresolved hole
 				// reads honestly as "not consolidating yet", not as a clock past its threshold.
@@ -168,7 +178,7 @@ export class Runtime {
 				poolValue: poolTokens(promotableObservations(branch).observations),
 				poolMax: this.config.consolidateAtPoolTokens,
 				ctxValue: contextTokens ?? 0,
-				ctxMax: this.config.compactAtContextTokens,
+				ctxMax: compactLimit,
 			});
 			return;
 		}
@@ -187,7 +197,7 @@ export class Runtime {
 			poolValue: poolTokens(promotableObservations(branch).observations),
 			poolMax: this.config.consolidateAtPoolTokens,
 			ctxValue: contextTokens ?? 0,
-			ctxMax: this.config.compactAtContextTokens,
+			ctxMax: compactLimit,
 		});
 	}
 

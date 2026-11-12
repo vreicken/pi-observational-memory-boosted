@@ -24,9 +24,9 @@ function enabledRuntime(chunkTokens = 20, observeFromTokens = 0): Runtime {
 }
 
 /** The `nextValue` the footer would render for this branch (captured off the gauge setter). */
-function gaugeFor(runtime: Runtime, branch: TestEntry[]): number {
+function gaugeFor(runtime: Runtime, branch: TestEntry[], windowSource?: { model?: { contextWindow?: number } }): number {
 	const spy = vi.spyOn(runtime.status, "setGauges");
-	runtime.refreshFooterGauges(branch, null);
+	runtime.refreshFooterGauges(branch, null, windowSource);
 	const gauges = spy.mock.calls.at(-1)?.[0];
 	spy.mockRestore();
 	if (!gauges) throw new Error("refreshFooterGauges did not set gauges");
@@ -143,3 +143,50 @@ describe("refreshFooterGauges — engagement floor (observeFromTokens)", () => {
 		expect(gauges).toMatchObject({ nextValue: 10, nextMax: 20 });
 	});
 });
+
+describe("refreshFooterGauges — window-aware limits (percent dials)", () => {
+	function fullGauges(
+		runtime: Runtime,
+		branch: TestEntry[],
+		windowSource?: { model?: { contextWindow?: number } },
+	): { nextValue: number; nextMax: number; ctxMax: number } {
+		const spy = vi.spyOn(runtime.status, "setGauges");
+		runtime.refreshFooterGauges(branch, null, windowSource);
+		const gauges = spy.mock.calls.at(-1)?.[0];
+		spy.mockRestore();
+		if (!gauges) throw new Error("refreshFooterGauges did not set gauges");
+		return { nextValue: gauges.nextValue, nextMax: gauges.nextMax, ctxMax: gauges.ctxMax };
+	}
+
+	const rawBranch = (): TestEntry[] => [rawMessage("raw-1", body), rawMessage("raw-2", body)]; // 20 tok
+
+	it("on a 128k model the percent floor (38.4k) wins over the 68k absolute — 40k raw is ENGAGED", () => {
+		const runtime = enabledRuntime(20, 68_000); // absolute floor 68k (DEFAULTS), chunk 20
+		expect(fullGauges(runtime, rawBranch(), { model: { contextWindow: 128_000 } })).toMatchObject({
+			nextValue: 20,
+			nextMax: 38_400,
+		});
+		// Unknown window → the configured absolute, byte-identical to the pre-percent behavior.
+		expect(fullGauges(runtime, rawBranch())).toMatchObject({ nextValue: 20, nextMax: 68_000 });
+	});
+
+	it("the context gauge max is the RESOLVED compact limit, not the raw absolute", () => {
+		const runtime = enabledRuntime();
+		runtime.config.compactAtContextTokens = 150_000; // absolute (DEFAULTS)
+		// 128k window → compactLimit = min(150k, 75% × 128k = 96k) = 96k.
+		expect(fullGauges(runtime, rawBranch(), { model: { contextWindow: 128_000 } }).ctxMax).toBe(96_000);
+		// Unknown window → the absolute.
+		expect(fullGauges(runtime, rawBranch()).ctxMax).toBe(150_000);
+	});
+
+	it("the engaged gauge (above the floor) is unchanged in shape — chunk countdown from the prefix tip", () => {
+		const runtime = enabledRuntime(20); // chunkTokens 20
+		const branch = [
+			rawMessage("raw-1", body),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+			rawMessage("raw-2", body),
+		];
+		// 10 tok past the tip, floor 0 (disabled) — resolved floor stays 0 with a window present.
+		expect(gaugeFor(runtime, branch, { model: { contextWindow: 128_000 } })).toBe(10);
+	});
+})

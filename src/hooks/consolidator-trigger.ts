@@ -40,7 +40,14 @@ type TriggerCtx = {
 	hasUI: boolean;
 	ui?: { notify: (message: string, level?: "info" | "warning" | "error") => void };
 	sessionManager: { getBranch: () => Entry[]; getEntries: () => Entry[] };
-	getContextUsage?: () => { tokens: number | null } | undefined;
+	/**
+	 * Live context-usage accessor. `contextWindow` rides along when the runtime exposes it: it
+	 * is the fallback window source for the footer gauges' window-aware limit resolution (the
+	 * primary is `model.contextWindow`, below).
+	 */
+	getContextUsage?: () => { tokens: number | null; contextWindow?: number } | undefined;
+	/** Current session model (may be undefined); its contextWindow feeds the resolved limits. */
+	model?: { contextWindow?: number };
 };
 
 let runCounter = 0;
@@ -165,6 +172,11 @@ export function evaluateConsolidatorTrigger(pi: ExtensionAPI, runtime: Runtime, 
 	if (runtime.consolidatorInFlight) return;
 
 	const branch = ctx.sessionManager.getBranch();
+	// PIN (window-aware-limits task, 2026-11-12): the consolidator clock stays POOL-denominated
+	// — `consolidateAtPoolTokens` against committed observation tokens, NO window-relative term
+	// (no percent of the model window ever enters this trigger). Owner decision: the consolidator
+	// must stay independent of the model's window, unlike the observer floor and the compact
+	// limit, whose resolveLimits() min() chains never apply here.
 	// T4 (task 2a95360e): trigger conditioning — the threshold AND the drain evaluate on the
 	// PROMOTABLE pool (in-prefix observations), never the raw pool. A spawn while a hole holds
 	// could legally do nothing (every drainable observation sits behind the hole); after a
@@ -235,7 +247,7 @@ async function dispatchConsolidator(
 		atomicWrite(indexPath(runtime.memoryRoot), renderIndexFile(listTopics(runtime.memoryRoot)));
 
 		runtime.status.workerDone(runId, toDrop.length);
-		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
+		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null, ctx);
 		if (ctx.hasUI && ctx.ui) {
 			runtime.queueToast(`om: consolidator promoted ${toDrop.length} obs`, "info", ctx.ui.notify.bind(ctx.ui));
 		}

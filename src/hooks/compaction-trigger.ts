@@ -7,6 +7,7 @@ import type {
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { rawTokensSinceLastCompaction, type Entry } from "../ledger/index.js";
+import { resolveLimits, sessionContextWindow } from "../config.js";
 import type { Runtime } from "../runtime.js";
 import { prepareCompactionDraft } from "./compaction-hook.js";
 
@@ -38,8 +39,9 @@ function turnWillContinue(event: TurnEndEvent): boolean {
 }
 
 /**
- * Trigger compaction at the actionable `turn_end` boundary once live context usage crosses
- * `compactAtContextTokens`.
+ * Trigger compaction at the actionable `turn_end` boundary once live context usage crosses the
+ * RESOLVED compact limit (`min(compactAtContextTokens, compactWindowPercent% × window)`).
+ * Unknown model/window → the raw absolute, byte-identical to the pre-percent behavior.
  *
  * The handler is an actionable boundary (pi >= 0.87): it may append structural entries and
  * request one continuation. We render the compaction entry here through the shared preparation
@@ -74,7 +76,7 @@ export function registerCompactionTrigger(pi: ExtensionAPI, runtime: Runtime): v
 			return;
 		}
 
-		if (!contextPressureTokens(ctx, runtime.config.compactAtContextTokens).due) return;
+		if (!contextPressureTokens(ctx, resolveLimits(runtime.config, { contextWindow: sessionContextWindow(ctx) }).compactLimit).due) return;
 
 		// Continuation is decided NOW, from this turn's event: `turn_end` had pending tool work.
 		// Terminal turns stop anyway; continuing one would create more work, not resume lost work.
@@ -97,6 +99,21 @@ export function registerCompactionTrigger(pi: ExtensionAPI, runtime: Runtime): v
 				},
 				runtime,
 			);
+
+			// Empty-block skip (the trigger path bypasses `session_before_compact`, so without this
+			// check an empty rendered block would be appended unconditionally and pi would take the
+			// "" summary verbatim — context drops unattempted history with an EMPTY summary block).
+			// `renderSummary(...) === ""` is the exact harm condition (zero covered boundaries is only
+			// a proxy). Skip the boundary — no entries, no continuation — and let the next boundary
+			// retry naturally (observers commit → block non-empty); if context keeps growing, pi's
+			// near-window compaction takes over and the hook's survival fallback handles it honestly.
+			// NEVER `{ cancel: true }` here: cancelling is unrecoverable (no retry is scheduled),
+			// and with a known window this trigger never fires in the survival zone anyway
+			// (compactLimit ≤ 75%·window < window − reserveTokens for windows above ~66k).
+			if (draft.summary === "") {
+				if (hasUI) ui?.notify("om: no observations committed yet — compaction deferred", "info");
+				return undefined;
+			}
 
 			const compactionDraft: CompactionEntryDraft = {
 				type: "compaction",

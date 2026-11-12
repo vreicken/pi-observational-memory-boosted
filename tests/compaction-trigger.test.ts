@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -34,6 +34,13 @@ function makeHarness(opts: {
 	/** true throws an Error, a string throws that non-Error value (the trigger stringifies it). */
 	getBranchThrows?: boolean | string;
 	headless?: boolean;
+	/**
+	 * Leave the memory root empty so the rendered block is EMPTY (no journey, no map, no
+	 * observations) — the empty-block skip's precondition. Default false: the harness writes a
+	 * JOURNEY.md so every draft summary is non-empty and the pre-existing cutoff/continuation
+	 * pins exercise the compaction path, not the skip.
+	 */
+	emptyBlock?: boolean;
 }): { runtime: Runtime; harness: Harness } {
 	const runtime = new Runtime();
 	runtime.enabled = opts.enabled ?? true;
@@ -47,6 +54,10 @@ function makeHarness(opts: {
 	const memoryRoot = mkdtempSync(join(tmpdir(), "om-trigger-"));
 	createdTempRoots.push(memoryRoot);
 	runtime.memoryRoot = join(memoryRoot, ".memory", "sess-1");
+	if (!opts.emptyBlock) {
+		mkdirSync(runtime.memoryRoot, { recursive: true });
+		writeFileSync(join(runtime.memoryRoot, "JOURNEY.md"), "project journey placeholder", "utf-8");
+	}
 	const ctx: CtxStub = {
 		hasUI: !opts.headless,
 		sessionManager: {
@@ -297,3 +308,41 @@ describe("registerCompactionTrigger boundary continuation", () => {
 		expect(harness.notifications).toEqual([]);
 	});
 });
+
+describe("registerCompactionTrigger — empty-block skip (research gap 5)", () => {
+	it("skips the boundary when the rendered block is empty — no entries, no continuation, notify", async () => {
+		// The trigger path bypasses session_before_compact, so an empty block would otherwise be
+		// appended unconditionally and pi would take the "" summary verbatim (context drops
+		// unattempted history with an EMPTY summary block).
+		const { runtime, harness } = makeHarness({ liveTokens: 500, emptyBlock: true, branch: [rawMessage("raw-1", "x".repeat(40))] });
+		const result = await harness.turn(turnEvent({ toolResults: [rawMessage("tr-1", "result")] }), harness.ctx);
+
+		expect(result).toBeUndefined();
+		expect(runtime.compactInFlight).toBe(false);
+		expect(harness.notifications.at(-1)).toEqual({
+			message: "om: no observations committed yet — compaction deferred",
+			level: "info",
+		});
+	});
+
+	it("never cancels on the skip path (cancelling is unrecoverable — no retry is scheduled)", async () => {
+		// The shape of the refusal: `undefined` (no boundary drafts at all), not { cancel: true }.
+		const { harness } = makeHarness({ liveTokens: 500, emptyBlock: true, branch: [rawMessage("raw-1", "x".repeat(40))] });
+		const result = await harness.turn(turnEvent({ toolResults: [rawMessage("tr-1", "result")] }), harness.ctx);
+		expect(result).toBeUndefined();
+	});
+
+	it("skips silently on a headless context (no ui to notify)", async () => {
+		const { harness } = makeHarness({ liveTokens: 500, emptyBlock: true, headless: true, branch: [rawMessage("raw-1", "x".repeat(40))] });
+		const result = await harness.turn(turnEvent({ toolResults: [rawMessage("tr-1", "result")] }), harness.ctx);
+		expect(result).toBeUndefined();
+		expect(harness.notifications).toEqual([]);
+	});
+
+	it("compacts normally once the block is non-empty (journey present → render non-empty)", async () => {
+		const { harness } = makeHarness({ liveTokens: 500, branch: [rawMessage("raw-1", "x".repeat(40))] });
+		const result = await harness.turn(turnEvent({ toolResults: [rawMessage("tr-1", "result")] }), harness.ctx);
+		expect(result?.entries).toHaveLength(1);
+		expect(result?.entries?.[0]?.type).toBe("compaction");
+	});
+})

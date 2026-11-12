@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { renderMemoryMap } from "../memory/index-render.js";
 import { listTopics, readJourney } from "../memory/paths.js";
 import type { Runtime } from "../runtime.js";
+import { sessionContextWindow } from "../config.js";
 import {
 	buildCompactionProjection,
 	buildObservationsCliffData,
@@ -32,8 +33,11 @@ import {
  * unresolved — the tail is the safety margin, never a blocker on compaction itself). The
  * prefix tip (T1's coveredPrefix) is undefined on a fresh frontier (nothing committed yet),
  * where every boundary is un-covered — the caller falls back to pi's proposal unchanged.
+ *
+ * Exported for the `/om:compact` emptiness pre-check (approximate by design): a covered chunk
+ * boundary is the cheapest proxy for "the projection would hold observations".
  */
-function chunkBoundaryIndices(branch: Entry[]): number[] {
+export function chunkBoundaryIndices(branch: Entry[]): number[] {
 	const indexes = entryIndexById(branch);
 	const set = new Set<number>();
 	for (const entry of branch) {
@@ -220,6 +224,43 @@ function declareTerminalCliffs(inputs: CompactionPreparationInputs): void {
 }
 
 /**
+ * Approximate, cheap pre-check for the manual `/om:compact` command: would a compaction RIGHT
+ * NOW render an empty block (and thus be vetoed by the hook, wasting the wait)? True when the
+ * would-be block has nothing to render — no covered chunk boundary (the cheapest proxy for
+ * "the projection would hold observations"), no unresolved cliff (the Coverage-notes lines),
+ * and neither a journey nor a memory map on disk — i.e. `renderSummary` would return "".
+ * Approximate BY DESIGN: an in-flight observer might commit a moment later, and a covered
+ * boundary with a fully tombstoned buffer can still render empty (the hook's veto on the
+ * actually prepared draft is the exact backstop) — the user can simply retry.
+ */
+export function couldCompactionRenderEmpty(runtime: Runtime, branch: Entry[]): boolean {
+	const journey = readJourney(runtime.memoryRoot)?.trim();
+	const map = renderMemoryMap(listTopics(runtime.memoryRoot));
+	return (
+		chunkBoundaryIndices(branch).length === 0 &&
+		unresolvedCliffs(branch).length === 0 &&
+		!journey &&
+		!(map && map.trim().length > 0)
+	);
+}
+
+/**
+ * The floor-veto warning, shared by the hook's veto and the `/om:compact` refusal. Honest for
+ * BOTH empty-block causes — the observer clock disengaged below the floor AND engaged-but-
+ * nothing-committed-yet — and names both knob families so the user can fix either side. The
+ * context/window figures are best-effort (live usage + the session model's window); absent
+ * values render as "?".
+ */
+export function emptyBlockWarning(contextTokens: number | null | undefined, contextWindow: number | undefined): string {
+	const tok = typeof contextTokens === "number" ? contextTokens.toLocaleString() : "?";
+	const win = typeof contextWindow === "number" ? contextWindow.toLocaleString() : "?";
+	return (
+		`om: compaction blocked — no observations committed yet (context ${tok} tok / window ${win} tok): ` +
+		"lower observeFromTokens/engageObserverPercent or raise compactAtContextTokens/compactWindowPercent"
+	);
+}
+
+/**
  * Coverage-gap notice lines for one compaction: ONE mechanical deterministic line per
  * unresolved cliff whose declared region lies strictly before the snapped cutoff (an
  * unresolved cliff AT-or-past the cutoff rides verbatim in the tail — accounted-for content
@@ -350,6 +391,33 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 				},
 				runtime,
 			);
+
+			// Empty-block guard, evaluated AFTER the observer wait on the actually prepared draft
+			// (`renderSummary(...) === ""` is the exact harm condition — pi takes an extension
+			// summary verbatim on both the manual and auto paths, never falling back on "", so an
+			// empty block would drop unattempted history with an EMPTY summary). A pre-wait check
+			// could veto a compaction whose in-flight observers were about to fill the block;
+			// preparing first may commit cliff records — durable honest accounting, raw history
+			// intact, idempotent on re-compact.
+			if (draft.summary === "") {
+				// MANUAL-only veto (owner decision 2026-11-12): pi-initiated compactions (reason
+				// "threshold"/"overflow") fire ONLY within pi's reserveTokens of the window — they
+				// are ALL survival-tier by construction and are never vetoed (cancelling one kills
+				// the run: no compaction is appended and no retry is scheduled). A manual compaction
+				// has no retry either, so cancelling it is harmless anywhere in the geometry — the
+				// veto needs no contextTokens/window knowledge at all.
+				if (event.reason === "manual") {
+					if (hasUI) {
+						ctx.ui.notify(emptyBlockWarning(ctx.getContextUsage?.()?.tokens, sessionContextWindow(ctx)), "warning");
+					}
+					return { cancel: true };
+				}
+				// Survival fallback (pi-initiated, ANY reason): the OM block is empty, so it must not
+				// replace pi's summary — omit the extension result so pi's own summarizer runs. Late
+				// but honest memory instead of a dead run or a silent empty block.
+				return undefined;
+			}
+
 			return {
 				compaction: {
 					summary: draft.summary,
