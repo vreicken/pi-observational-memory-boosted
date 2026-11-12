@@ -93,9 +93,12 @@ export type PromotableObservations = {
  * duplicate of an older timestamp in a LATER marker never re-attributes the observation.
  * Canonical markers (keyed at a unit's end id) attribute to that unit; GRANDFATHERED
  * cursor-era markers (coversUpToId not a canonical unit end) attribute to the unit
- * CONTAINING their covers index, so old-session observations keep draining under the new
- * scan (task 6090069b AC 8). Tombstones subtract at timestamp level exactly as foldLedger
- * drops them.
+ * CONTAINING their covers index for display/accounting only — they do NOT satisfy the
+ * scan's observed flag, so their unit stays unobserved and gates promotion until the
+ * hunter re-observes it at its canonical end id (task 6090069b AC 8's hunter-ignores-them
+ * rule makes that re-observation inevitable — self-healing; see
+ * tests/ledger.coverage.test.ts's grandfathered-marker pin). Tombstones subtract at
+ * timestamp level exactly as foldLedger drops them.
  */
 export function promotableObservations(branch: Entry[]): PromotableObservations {
 	const flags = scanUnitFlags(branch);

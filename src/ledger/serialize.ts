@@ -46,7 +46,8 @@ function textAndPlaceholders(content: unknown, options: { includeThinking?: bool
 				parts.push(`[thinking: ${block.thinking}]`);
 				continue;
 			}
-			parts.push("[non-text content omitted]");
+			// Excluded thinking is private deliberation, not content — skip silently, no
+			// placeholder (sourceEntryPlainText's verbatim-tier path; see task 5e11c803).
 			continue;
 		}
 		if (block.type === "toolCall" && typeof block.name === "string") {
@@ -102,8 +103,8 @@ export type RenderableEntry = {
 /**
  * The plain text of one source entry — the raw content without the timestamp label wrapper
  * (used by the tiny-unit verbatim tier, which renders its own kind label). Mirrors the
- * per-kind rendering of `serializeBranchEntries` exactly; thinking stays excluded (it is
- * private deliberation, not observation content).
+ * per-kind rendering of `serializeBranchEntries` exactly; thinking stays excluded and
+ * contributes no placeholder (it is private deliberation, not observation content).
  */
 export function sourceEntryPlainText(entry: RenderableEntry): string {
 	if (entry.type === "message" && entry.message) {

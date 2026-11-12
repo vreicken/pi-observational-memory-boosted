@@ -123,11 +123,6 @@ export function partitionBranch(branch: Entry[]): CanonicalUnit[] {
 	return units;
 }
 
-/** The unit ending at `endId`, or undefined (stale/foreign id). */
-export function unitForEndId(units: readonly CanonicalUnit[], endId: string): CanonicalUnit | undefined {
-	return units.find((unit) => unit.endId === endId);
-}
-
 /** The unit whose entry range contains branch `index`, or undefined. */
 export function unitContainingIndex(units: readonly CanonicalUnit[], index: number): CanonicalUnit | undefined {
 	return units.find((unit) => unit.startIndex <= index && index <= unit.endIndex);

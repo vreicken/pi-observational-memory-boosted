@@ -38,12 +38,23 @@ describe("sourceEntryPlainText — raw text per source kind (no timestamp wrappe
 			},
 		});
 		// The privacy guarantee: thinking text never reaches the serialized content; tool calls
-		// are placeholders. The thinking block renders the generic "[non-text content omitted]"
-		// marker (see the QA reasoning entry) — asserted around it, not frozen on it.
+		// are placeholders. The excluded thinking block contributes nothing — no placeholder
+		// either — so the text and tool-call placeholder follow each other directly.
 		const text = sourceEntryPlainText(entry);
 		expect(text).not.toContain("private deliberation");
 		expect(text).toContain("reading the file");
 		expect(text).toContain('[bash({"cmd":"ls"})]');
+		expect(text).toBe('reading the file [bash({"cmd":"ls"})]');
+	});
+
+	it("contributes no placeholder for an assistant entry containing ONLY a thinking block", () => {
+		const entry = rawMessage("a2", "", {
+			message: {
+				role: "assistant",
+				content: [{ type: "thinking", thinking: "private deliberation" }],
+			},
+		});
+		expect(sourceEntryPlainText(entry)).toBe("");
 	});
 
 	it("renders custom_message text from string and block content", () => {
