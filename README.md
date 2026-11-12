@@ -198,6 +198,33 @@ static-provider setups);
 - **Footgun:** do NOT list om's own package here — under `-ne` the worker intentionally
   does not load it, and an explicit `-e` entry would re-load it (recursion vector).
 
+### Rebuilding the list: `/om:reconnect-providers`
+
+Hand-maintaining `workerExtensions` rots: you swap the master session across providers and
+must remember to extend the list. The command scans the pi installation for
+provider-registering extensions and offers to rebuild the whitelist (depends on the
+`workerExtensions` config key + worker argv/stderr plumbing from task 69c6199a):
+
+1. **Scan** via pi's own resolver (`DefaultPackageManager.resolve()` with missing sources
+   skipped — nothing is installed) over agent-dir AND project packages, `extensions`
+   settings arrays, and auto-discovered files.
+2. **Detect** `registerProvider(` by read-only text scan of each entry file plus — for
+   package-origin resources — all `.ts`/`.js` sources under the package root (the real
+   call often lives outside the manifest entry, e.g. in `src/runtime.ts`). Provider names
+   are extracted best-effort; every hit is a CANDIDATE (comments and runtime conditionals
+   produce false positives), never a verified provider — the first real worker spawn is
+   ground truth.
+3. **Confirm + write**: the candidate table (provider → source kind → whitelist entry),
+   then a confirmation before writing selected entries into `om.workerExtensions` in the
+   GLOBAL settings — merging with, never replacing, existing entries (deduped by resolved
+   form). A project-level `om.workerExtensions` triggers a shadowing warning. After a
+   confirmed write the live runtime config reloads (no session restart needed).
+
+`/om:reconnect-providers print` (or `--print`) shows the table and writes nothing.
+
+The command never spawns a pi process, never executes extension code, and never touches
+auth storage or credentials. om's own package is always excluded (the footgun above).
+
 ## Window-aware limits
 
 The two dial families — the observer engagement floor and the compaction threshold — resolve

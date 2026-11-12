@@ -10,10 +10,25 @@ vi.mock("../src/hooks/consolidator-trigger.js", () => ({
 	evaluateConsolidatorTrigger: vi.fn(),
 }));
 
+// reconnect-providers' scan hits the real pi resolver and the real agent dir — swap the
+// scan module for stubs; the merge/write helpers are unit-tested in providers-scan.test.ts.
+vi.mock("../src/providers/scan.js", () => ({
+	scanProviderCandidates: vi.fn(),
+	readGlobalWorkerExtensions: vi.fn(() => []),
+	readProjectWorkerExtensions: vi.fn(() => []),
+	mergeWorkerExtensions: vi.fn((_existing: string[], additions: string[]) => [...additions]),
+	writeGlobalWorkerExtensions: vi.fn((_agentDir: string, additions: string[]) => ({ existing: [], merged: [...additions] })),
+	describeCandidate: vi.fn((c: { providerNames: string[]; sourceKind: string; whitelistEntry: string }) =>
+		`${c.providerNames.join(", ") || "(unextracted)"} — ${c.sourceKind} — ${c.whitelistEntry}`),
+	formatHitFiles: vi.fn(() => "hits"),
+}));
+
 import { registerCompactCommand } from "../src/commands/compact.js";
 import { registerConsolidateCommand } from "../src/commands/consolidate.js";
+import { registerReconnectProvidersCommand } from "../src/commands/reconnect-providers.js";
 import { registerStatusCommand } from "../src/commands/status.js";
 import { evaluateConsolidatorTrigger } from "../src/hooks/consolidator-trigger.js";
+import { scanProviderCandidates, writeGlobalWorkerExtensions, readProjectWorkerExtensions, type ProviderCandidate } from "../src/providers/scan.js";
 import { Runtime } from "../src/runtime.js";
 import { assistantToolCallMessage, observation, observationsCliffEntry, observationsPendingEntry, observationsRecordedEntry, rawMessage, contextEditEntry, type TestEntry } from "./fixtures/session.js";
 
@@ -546,5 +561,119 @@ describe("registerStatusCommand — engagement floor display", () => {
 
 		const report = notifications[0].message;
 		expect(report).toContain("next observer: 10,000 / 10,000 tok");
+	});
+});
+
+// ── registerReconnectProvidersCommand ────────────────────────────────────────────────────
+
+const candidate: ProviderCandidate = {
+	entryPath: "/agent/extensions/router-models.ts",
+	packageRoot: undefined,
+	source: "auto",
+	sourceKind: "discovered",
+	providerNames: ["router"],
+	hitFiles: ["/agent/extensions/router-models.ts"],
+	whitelistEntry: "/agent/extensions/router-models.ts",
+};
+
+describe("registerReconnectProvidersCommand", () => {
+	function stubCtx(overrides: { confirm?: (title: string, message: string) => Promise<boolean> } = {}): {
+		ctx: CtxStub & { ui: UIStub & { confirm: (title: string, message: string) => Promise<boolean> } };
+		notifications: Notification[];
+		confirms: Array<{ title: string; message: string }>;
+	} {
+		const notifications: Notification[] = [];
+		const confirms: Array<{ title: string; message: string }> = [];
+		const { ctx } = makeCtx({
+			ui: {
+				notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }),
+				confirm: async (title: string, message: string) => {
+					confirms.push({ title, message });
+					return overrides.confirm ? overrides.confirm(title, message) : true;
+				},
+			} as unknown as UIStub,
+		});
+		return { ctx: ctx as CtxStub & { ui: UIStub & { confirm: (t: string, m: string) => Promise<boolean> } }, notifications, confirms };
+	}
+
+	function freshRuntime(): Runtime {
+		const runtime = new Runtime();
+		runtime.configLoaded = true;
+		return runtime;
+	}
+
+	function makeCommand() {
+		const { pi, commands } = makePi();
+		const runtime = freshRuntime();
+		const reloadConfig = vi.spyOn(runtime, "reloadConfig").mockImplementation(() => {});
+		registerReconnectProvidersCommand(pi, runtime);
+		const handler = commandHandler(commands, "om:reconnect-providers");
+		return { handler, runtime, reloadConfig };
+	}
+
+	afterEach(() => {
+		vi.mocked(scanProviderCandidates).mockReset();
+		vi.mocked(scanProviderCandidates).mockResolvedValue([]);
+		vi.mocked(writeGlobalWorkerExtensions).mockClear();
+		vi.mocked(readProjectWorkerExtensions).mockReturnValue([]);
+	});
+
+	it("notifies when the scan finds no candidates and writes nothing", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([]);
+		const { handler } = makeCommand();
+		const { ctx, notifications } = stubCtx();
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(notifications[0]?.message).toContain("no registerProvider( candidates");
+		expect(writeGlobalWorkerExtensions).not.toHaveBeenCalled();
+	});
+
+	it("renders the candidate table in print-only mode without writing or confirming", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		const { handler } = makeCommand();
+		const { ctx, notifications, confirms } = stubCtx();
+		await handler.handler("print", ctx as unknown as ExtensionCommandContext);
+		expect(notifications[0]?.message).toContain("router");
+		expect(confirms).toHaveLength(0);
+		expect(writeGlobalWorkerExtensions).not.toHaveBeenCalled();
+	});
+
+	it("asks for confirmation, writes the pending entries, and reloads the runtime config", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		const { handler, reloadConfig } = makeCommand();
+		const { ctx, notifications, confirms } = stubCtx();
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(confirms).toHaveLength(1);
+		expect(confirms[0]?.message).toContain("GLOBAL settings");
+		expect(writeGlobalWorkerExtensions).toHaveBeenCalledTimes(1);
+		expect(reloadConfig).toHaveBeenCalledWith(ctx.cwd);
+		expect(notifications.at(-1)?.message).toContain("wrote om.workerExtensions");
+	});
+
+	it("writes nothing when the user cancels", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		const { handler } = makeCommand();
+		const { ctx, notifications } = stubCtx({ confirm: async () => false });
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(writeGlobalWorkerExtensions).not.toHaveBeenCalled();
+		expect(notifications.at(-1)?.message).toContain("cancelled");
+	});
+
+	it("warns when a project-level om.workerExtensions would shadow the global write", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		vi.mocked(readProjectWorkerExtensions).mockReturnValue(["npm:proj-pkg"]);
+		const { handler } = makeCommand();
+		const { ctx, notifications } = stubCtx();
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		const warning = notifications.find((n) => n.level === "warning");
+		expect(warning?.message).toContain("shadows the global");
+	});
+
+	it("surfaces scan failures as an error notification", async () => {
+		vi.mocked(scanProviderCandidates).mockRejectedValue(new Error("boom"));
+		const { handler } = makeCommand();
+		const { ctx, notifications } = stubCtx();
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(notifications[0]?.level).toBe("error");
+		expect(notifications[0]?.message).toContain("boom");
 	});
 });

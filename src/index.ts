@@ -16,6 +16,7 @@ import { registerCompactCommand } from "./commands/compact.js";
 import { registerBackfillCommand } from "./commands/backfill.js";
 import { registerConsolidateCommand } from "./commands/consolidate.js";
 import { registerStatusCommand } from "./commands/status.js";
+import { registerReconnectProvidersCommand } from "./commands/reconnect-providers.js";
 import { registerCompactionHook } from "./hooks/compaction-hook.js";
 import { registerCompactionTrigger } from "./hooks/compaction-trigger.js";
 import { registerConsolidatorTrigger } from "./hooks/consolidator-trigger.js";
@@ -98,6 +99,7 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 	registerCompactionHook(pi, runtime);
 
 	registerStatusCommand(pi, runtime);
+	registerReconnectProvidersCommand(pi, runtime);
 	registerCompactCommand(pi, runtime);
 	registerBackfillCommand(pi, runtime);
 	registerConsolidateCommand(pi, runtime);

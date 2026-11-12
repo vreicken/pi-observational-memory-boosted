@@ -134,6 +134,8 @@ export const DEFAULTS: Config = {
 const THINKING_LEVEL_VALUES: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 const SETTINGS_KEY = "observational-memory";
+/** Settings namespace OM owns in global/project `settings.json` — shared with the reconnect-providers writer. */
+export { SETTINGS_KEY as OM_SETTINGS_NAMESPACE };
 const PASSIVE_ENV = "PI_OM_PASSIVE";
 
 function positiveIntegerOrUndefined(value: unknown): number | undefined {

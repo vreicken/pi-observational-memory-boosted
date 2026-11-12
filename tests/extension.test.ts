@@ -127,7 +127,7 @@ describe("observationalMemory wiring", () => {
 
 	it("registers every command and event handler exactly once", () => {
 		const harness = makeHarness(cwd);
-		expect([...harness.commands.keys()].sort()).toEqual(["om", "om:backfill", "om:compact", "om:consolidate", "om:status"]);
+		expect([...harness.commands.keys()].sort()).toEqual(["om", "om:backfill", "om:compact", "om:consolidate", "om:reconnect-providers", "om:status"]);
 		expect(harness.handlers.get("session_start")).toHaveLength(1);
 		expect(harness.handlers.get("session_shutdown")).toHaveLength(1);
 		// observer trigger + consolidation trigger + eviction flush + compaction trigger all ride turn_end.

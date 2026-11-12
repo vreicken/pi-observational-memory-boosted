@@ -153,6 +153,17 @@ export class Runtime {
 	}
 
 	/**
+	 * Reload the cached config after an external writer changed settings (e.g.
+	 * /om:reconnect-providers writing om.workerExtensions): ensureConfig caches, so without
+	 * this the new whitelist would only apply next session.
+	 */
+	reloadConfig(cwd: string): void {
+		this.masterCwd = cwd;
+		this.config = loadConfig(cwd);
+		this.configLoaded = true;
+	}
+
+	/**
 	 * Recompute the live footer gauges (next-observer + pool + context) from the current branch.
 	 *
 	 * `windowSource` (typically the boundary event's `ctx`) feeds the window-aware limit
