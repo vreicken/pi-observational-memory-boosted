@@ -259,7 +259,7 @@ describe("promotableObservations — re-based onto the unit scan (AC 7)", () => 
 		expect(result.observations.map((o) => o.timestamp)).toEqual(["2026-05-02T10:00:02", "2026-05-02T10:00:03"]);
 	});
 
-	it("an exhausted-and-in-flight earlier unit still gates promotion (its retry can still record)", () => {
+	it("an exhausted earlier unit does NOT gate promotion, even while a manual retry may later record it", () => {
 		// promotableObservations has no overlay input (AC 7's rule has no in-flight term) — this
 		// test pins the REAL behavior: an exhausted unit a does not block promotion, even while
 		// a manual retry may later record it. The gap-notice/compaction layer owns in-flight

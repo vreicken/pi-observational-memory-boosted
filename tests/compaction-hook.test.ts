@@ -434,20 +434,25 @@ describe("coverage gap notices at compaction (AC 6: exhausted units replace clif
 		expect(result.compaction.details).toMatchObject({ type: "om.folded", version: 1 });
 	});
 
-	it("does NOT render a notice for an exhausted unit at-or-past the cutoff (it rides verbatim)", async () => {
+	it("the lone-user frontier bounds the cut even at a tiny tail target; the exhausted window before it keeps its notice", async () => {
 		const branch = terminalBranch();
 		const harness = makeHarness({ branch });
 		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
-		// Tails: raw-1 → 90 … raw-8 → 20. tailTokens 20 → cut at end-of-8 → keep raw-9 — no
-		// exhausted unit lies strictly before the cutoff... except raw-6 (end index 10 < cutoff).
-		// Use a HUGE tailTokens: still bounded by raw-9 (fresh) → best is raw-1's 90. The
-		// exhausted unit raw-6 still lies before the cutoff, so this only pins the stable shape.
+		// Tails: raw-1 → 90 … raw-8 → 20, raw-9 → 10. raw-10 is a lone-user frontier
+		// (unsettled, unobserved) so the legal region ends at end-of-9; tailTokens 20 is exact at
+		// end-of-8 → keep raw-9.
 		harness.runtime.config.tailTokens = 20;
 
 		const result = (await harness.handler(eventFor(branch), harness.ctx)) as {
-			compaction: { firstKeptEntryId: string };
+			compaction: { summary: string; firstKeptEntryId: string };
 		};
 		expect(result.compaction.firstKeptEntryId).toBe("raw-9");
+		// raw-6 (the exhausted unit) lies STRICTLY BEFORE that cutoff, so its derived gap notice
+		// renders — exhausted units ride the notice, never the verbatim tail.
+		expect(result.compaction.summary).toContain("## Coverage notes");
+		expect(result.compaction.summary).toContain(
+			"no observations exist for this window between 2026-05-02T10:00:06.000Z and 2026-05-02T10:00:06.000Z; observation attempts were exhausted",
+		);
 	});
 
 	it("a still-live hole stops NOTHING: the cut lands before it and no notice exists yet", async () => {
