@@ -14,6 +14,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerCompactCommand } from "./commands/compact.js";
 import { registerBackfillCommand } from "./commands/backfill.js";
+import { registerRetryObsCommand } from "./commands/retry-obs.js";
 import { registerConsolidateCommand } from "./commands/consolidate.js";
 import { registerStatusCommand } from "./commands/status.js";
 import { registerReconnectProvidersCommand } from "./commands/reconnect-providers.js";
@@ -102,5 +103,6 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 	registerReconnectProvidersCommand(pi, runtime);
 	registerCompactCommand(pi, runtime);
 	registerBackfillCommand(pi, runtime);
+	registerRetryObsCommand(pi, runtime);
 	registerConsolidateCommand(pi, runtime);
 }
