@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { resolve } from "node:path";
 
 // The observer trigger spawns subprocesses; everything here pins the DISPATCH bookkeeping and
 // tier selection, so the spawn and IPC modules are stubbed — no real worker runs.
@@ -59,7 +60,7 @@ type Env = {
 	appended: Array<{ customType: string; data: unknown }>;
 };
 
-function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: string; contextWindow?: number }; thinkingLevel?: string; observeFromTokens?: number }): Env {
+function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: string; contextWindow?: number }; thinkingLevel?: string; observeFromTokens?: number; workerExtensions?: string[]; masterCwd?: string }): Env {
 	const runtime = new Runtime();
 	runtime.enabled = true;
 	runtime.configLoaded = true;
@@ -70,6 +71,8 @@ function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: st
 	// Floor off by default: the suites below pin the ungated clock; the engagement floor has
 	// its own describe (opts.observeFromTokens opts into it).
 	runtime.config.observeFromTokens = opts.observeFromTokens ?? 0;
+	if (opts.workerExtensions) runtime.config.workerExtensions = opts.workerExtensions;
+	runtime.masterCwd = opts.masterCwd ?? "";
 
 	const branch = opts.branch;
 	const appended: Array<{ customType: string; data: unknown }> = [];
@@ -113,6 +116,35 @@ beforeEach(() => {
 function stdinOf(call: number): string {
 	return String((vi.mocked(spawnWorker).mock.calls[call][0] as { stdin: string }).stdin);
 }
+
+describe("workerExtensions whitelist wiring (spawn sites share one resolved list)", () => {
+	it("resolves the whitelist in the master and passes the resolved entries to the spawn argv", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [observation("2026-05-02T10:00:01")] });
+
+		const env = makeEnv({
+			branch: [chunk("raw-1...", 400)],
+			workerExtensions: ["./pkg-ext", "/abs/ext.ts"],
+			masterCwd: "/proj",
+		});
+		await env.runtime.whenObserversIdle();
+
+		const argv = vi.mocked(buildWorkerArgv).mock.calls[0][0] as { workerExtensions?: string[] };
+		// Relative entries resolved against the MASTER cwd before the spawn; absolutes verbatim.
+		expect(argv.workerExtensions).toEqual([resolve("/proj", "./pkg-ext"), "/abs/ext.ts"]);
+	});
+
+	it("passes an empty resolved list when no whitelist is configured (byte-identical argv shape)", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [observation("2026-05-02T10:00:01")] });
+
+		const env = makeEnv({ branch: [chunk("raw-1...", 400)] });
+		await env.runtime.whenObserversIdle();
+
+		const argv = vi.mocked(buildWorkerArgv).mock.calls[0][0] as { workerExtensions?: string[] };
+		expect(argv.workerExtensions).toEqual([]);
+	});
+});
 
 describe("covered-prefix dispatch watermark (T2 core)", () => {
 	it("re-dispatches a committed hole from the prefix tip even with backlog below chunkTokens", async () => {

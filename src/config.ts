@@ -87,6 +87,21 @@ export interface Config {
 	evictionMinTokens: number;
 	/** Shallow-guard: spans whose end is farther than this many raw tokens from the branch tip are skipped. */
 	evictionWindowTokens: number;
+	/**
+	 * Extension paths the worker MUST load on top of `--no-extensions` — the provider-bearing
+	 * package extensions. pi has no separate "provider" resource class: `registerProvider()`
+	 * lives on the extension API, so `-ne` hides package-registered models from workers
+	 * (resource-loader.js:424 — under noExtensions only CLI `-e` paths load). Default `[]`, which
+	 * is byte-identical worker argv for static-provider setups. Entry forms: absolute file
+	 * paths, absolute package-root DIRECTORIES (pi reads the package's pi manifest),
+	 * `builtin:<name>` pass-through, and `npm:<pkg>` sugar — resolved OM-side to
+	 * `<agentDir>/npm/node_modules/<pkg>`; never handed to pi as `npm:` (pi parses that as a
+	 * temporary-scope source: hashed temp-dir install + per-spawn network probe). Relative
+	 * entries resolve against the MASTER cwd. One shared list for observers, the consolidator
+	 * and the tier-2 fallback chain. Footgun: listing om's own package here re-loads it in the
+	 * worker (normally excluded under `-ne`) — don't.
+	 */
+	workerExtensions: string[];
 }
 
 export const DEFAULTS: Config = {
@@ -113,6 +128,7 @@ export const DEFAULTS: Config = {
 	evictObservedEntries: false,
 	evictionMinTokens: 5_000,
 	evictionWindowTokens: 40_000,
+	workerExtensions: [],
 };
 
 const THINKING_LEVEL_VALUES: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -144,6 +160,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Whitelist validator for the `workerExtensions` list: a non-array falls back to DEFAULTS
+ * (the key is simply not normalized); a valid array keeps only its non-empty string entries
+ * (an explicit empty array stays an explicit empty array).
+ */
+function stringListOrUndefined(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
 }
 
 function normalizeModel(value: unknown, fallback: ConfiguredModel): ConfiguredModel {
@@ -189,6 +215,8 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
 	if (typeof value.evictObservedEntries === "boolean") normalized.evictObservedEntries = value.evictObservedEntries;
+	const workerExtensions = stringListOrUndefined(value.workerExtensions);
+	if (workerExtensions !== undefined) normalized.workerExtensions = workerExtensions;
 	if (isRecord(value.models)) {
 		normalized.models = {
 			observer: normalizeModel(value.models.observer, base.models.observer),

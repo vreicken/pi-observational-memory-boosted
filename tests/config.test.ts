@@ -112,6 +112,35 @@ describe("loadConfig — eviction keys", () => {
 	});
 });
 
+describe("loadConfig — workerExtensions (the worker whitelist)", () => {
+	it("defaults to an empty array — byte-identical worker argv for static-provider setups", () => {
+		expect(DEFAULTS.workerExtensions).toEqual([]);
+		expect(loadConfig(cwd).workerExtensions).toEqual([]);
+	});
+
+	it("accepts a list of paths from the settings namespace", () => {
+		writeSettings({ workerExtensions: ["/abs/ext.ts", "builtin:mcp", "npm:pi-commandcode-provider"] });
+		expect(loadConfig(cwd).workerExtensions).toEqual(["/abs/ext.ts", "builtin:mcp", "npm:pi-commandcode-provider"]);
+	});
+
+	it("keeps an explicit empty array as an explicit empty array", () => {
+		writeSettings({ workerExtensions: [] });
+		expect(loadConfig(cwd).workerExtensions).toEqual([]);
+	});
+
+	it("falls back to the default on a non-array value (same per-key discipline as the number/boolean keys)", () => {
+		for (const junk of ["ext.ts", 5, true, null, { path: "ext.ts" }]) {
+			writeSettings({ workerExtensions: junk as never });
+			expect(loadConfig(cwd).workerExtensions).toEqual(DEFAULTS.workerExtensions);
+		}
+	});
+
+	it("drops non-string and empty-string entries from a valid array instead of rejecting the whole key", () => {
+		writeSettings({ workerExtensions: ["/abs/ext.ts", "", 42, null, "builtin:mcp"] });
+		expect(loadConfig(cwd).workerExtensions).toEqual(["/abs/ext.ts", "builtin:mcp"]);
+	});
+});
+
 describe("modelChainFor — the runtime [config → session] two-tier chain", () => {
 	const config = DEFAULTS;
 

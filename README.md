@@ -135,6 +135,7 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "evictObservedEntries": false,       // mid-cycle eviction of fully-observed oversized spans
     "evictionMinTokens": 5000,           // span size below which eviction is skipped
     "evictionWindowTokens": 40000,       // only spans in the [tailTokens, evictionWindowTokens] depth band evict
+    "workerExtensions": [],              // extension paths workers load on top of --no-extensions (package-registered providers)
     "models": {
       "observer":     { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "low" },
       "consolidator": { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "high" }
@@ -147,6 +148,50 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
 
 `PI_OM_PASSIVE=1` forces `passive` (disables all triggers) for clean `/tree` testing.
 `passive` is a power-user setting distinct from the on/off gate.
+
+## Worker extensions (`workerExtensions`)
+
+pi has no separate "provider" resource class: `registerProvider()` is a method on the
+extension API, so a provider package IS an extension. om spawns workers with
+`--no-extensions` (`-ne`), which excludes discovered, configured, built-in AND
+package-provided extensions — so any model registered by a package (e.g.
+`pi-commandcode-provider` registering `commandcode/*`) does not exist inside a worker:
+every observer/consolidator spawn on such a model fails with
+`Error: Model "..." not found`, and the failure used to hide behind a flood of
+`No models match pattern "..."` startup warnings.
+
+`workerExtensions` lists the extension paths a worker MUST load on top of `-ne` — the
+provider-bearing package extensions. Empty by default (byte-identical worker argv for
+static-provider setups);
+
+```jsonc
+"workerExtensions": [
+  "npm:pi-commandcode-provider"   // sugar → ~/.pi/agent/npm/node_modules/pi-commandcode-provider
+  // "C:/Users/me/.pi/agent/npm/node_modules/pi-commandcode-provider"  // absolute package root also works
+  // "builtin:mcp"                    // built-in pass-through
+]
+```
+
+- **One shared list** for observers, the consolidator and the tier-2 fallback chain: a
+  worker needs whichever provider its own `--model` names plus any fallback chain member.
+  If the MASTER session runs on a package provider, whitelist it too — tier-2 fallback
+  maps the master's model into workers.
+- **Entry forms:** absolute file paths, absolute package-root DIRECTORIES (pi reads the
+  package's pi manifest), `builtin:<name>` pass-through, and `npm:<pkg>` sugar. Relative
+  paths resolve against the master's cwd (the worker's cwd is the memory root).
+- **Why not `pi`-native `npm:` in `-e`:** pi parses `-e npm:<pkg>` as a temporary-scope
+  source — it installs into a hashed temp dir (not the user-scope install dir) and probes
+  the network for updates on EVERY spawn. om resolves the sugar itself to
+  `<agent dir>/npm/node_modules/<pkg>` and hands pi only resolved local paths.
+- **Escape hatch:** the sugar only covers the user-scope install dir (`pi install`).
+  Legacy/pnpm-global installs aren't resolved — a missing path surfaces pi's non-fatal
+  `Extension path does not exist` error; use the raw absolute path instead.
+- **Failure diagnostics:** worker failure messages are tail-biased and drop the nonfatal
+  `No models match pattern` startup warnings, so the fatal line stays visible; when it
+  names a missing model/provider, the message appends a hint pointing at
+  `om.workerExtensions`.
+- **Footgun:** do NOT list om's own package here — under `-ne` the worker intentionally
+  does not load it, and an explicit `-e` entry would re-load it (recursion vector).
 
 ## Window-aware limits
 

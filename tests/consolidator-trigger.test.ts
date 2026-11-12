@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentStartEvent, ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 
@@ -94,6 +94,8 @@ describe("consolidator trigger", () => {
 			withContextUsage?: boolean;
 			consolidateAtPoolTokens?: number;
 			poolTargetTokens?: number;
+			workerExtensions?: string[];
+			masterCwd?: string;
 		} = {},
 	): Harness {
 		const runtime = new Runtime();
@@ -103,6 +105,8 @@ describe("consolidator trigger", () => {
 		runtime.config.consolidateAtPoolTokens = opts.consolidateAtPoolTokens ?? 20;
 		runtime.config.poolTargetTokens = opts.poolTargetTokens ?? 10;
 		runtime.consolidatorInFlight = opts.inFlight ?? false;
+		if (opts.workerExtensions) runtime.config.workerExtensions = opts.workerExtensions;
+		runtime.masterCwd = opts.masterCwd ?? "";
 
 		const root = mkdtempSync(join(tmpdir(), "om-consolidator-"));
 		tempRoots.push(root);
@@ -201,6 +205,23 @@ describe("consolidator trigger", () => {
 	});
 
 	describe("dispatch", () => {
+		it("resolves the workerExtensions whitelist in the master and hands the resolved list to the argv", async () => {
+			const harness = register(
+				makeHarness({
+					branch: ledgerBranch([OLD_OBS, NEW_OBS]),
+					workerExtensions: ["./pkg-ext", "/abs/ext.ts"],
+					masterCwd: "/proj",
+				}),
+			);
+			vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
+
+			evaluateConsolidatorTrigger(harness.pi, harness.runtime, harness.ctx);
+			await settleDispatch(harness);
+
+			const argvArgs = vi.mocked(buildWorkerArgv).mock.calls.at(-1)![0] as { workerExtensions?: string[] };
+			expect(argvArgs.workerExtensions).toEqual([resolve("/proj", "./pkg-ext"), "/abs/ext.ts"]);
+		});
+
 		it("promotes the overflow, tombstones exactly the promoted batch, and re-renders INDEX.md", async () => {
 			const harness = register(makeHarness({ branch: ledgerBranch([OLD_OBS, NEW_OBS]) }));
 			// A topic file on disk so the re-rendered INDEX has something to describe.
@@ -224,6 +245,8 @@ describe("consolidator trigger", () => {
 			const argvArgs = vi.mocked(buildWorkerArgv).mock.calls.at(-1)![0];
 			expect(argvArgs.model).toEqual(harness.runtime.config.models.consolidator);
 			expect(argvArgs.sessionName).toMatch(/^om-consolidator-/);
+			// No whitelist configured → an empty resolved list (byte-identical to the static shape).
+			expect(argvArgs.workerExtensions).toEqual([]);
 			// The data payload rides the piped stdin option, carrying the overflow observation but
 			// not the one that stays in the pool (a29adc56 — chunk-size payloads never enter argv,
 			// Windows' 32,767-char CreateProcessW cap); the argv `-p` carries the instruction only.

@@ -33,7 +33,9 @@ import { nowTimestamp } from "../ledger/serialize.js";
 import { renderIndexFile } from "../memory/index-render.js";
 import { atomicWrite, indexPath, listTopics, readJourney } from "../memory/paths.js";
 import type { Runtime } from "../runtime.js";
+import { resolveWorkerExtensionEntries } from "../spawn/extensions.js";
 import { buildWorkerArgv, buildWorkerEnv, spawnWorker } from "../spawn/launch.js";
+import { workerFailureMessage } from "../spawn/stderr.js";
 import { recordWorkerCost } from "./observer-trigger.js";
 
 type TriggerCtx = {
@@ -230,13 +232,16 @@ async function dispatchConsolidator(
 			model: runtime.config.models.consolidator,
 			sessionName: `om-consolidator-${runId}`,
 			kickoffPrompt: instruction,
+			// Same shared whitelist as the observer spawns (see observer-trigger.ts) — a
+			// package-registered consolidator provider needs the same -e entries.
+			workerExtensions: resolveWorkerExtensionEntries(runtime.config.workerExtensions, runtime.masterCwd),
 		});
 		const env = buildWorkerEnv("consolidator", { memoryRoot: runtime.memoryRoot, runId });
 		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, stdin: stdinPayload, signal: controller.signal });
 		// Capture cost before the exit-code check so a partial run's spend is still recorded.
 		recordWorkerCost(pi, runtime, ctx, "consolidator", runId);
 		if (exit.code !== 0) {
-			throw new Error(`consolidator exited with code ${exit.code}${exit.stderr ? `: ${exit.stderr.trim().slice(0, 200)}` : ""}`);
+			throw new Error(workerFailureMessage("consolidator", exit));
 		}
 
 		// Trust the consolidator: on clean exit it has folded (or discarded) everything we handed it.

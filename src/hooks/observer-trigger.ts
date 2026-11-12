@@ -23,7 +23,9 @@ import {
 	type SourceSlice,
 } from "../ledger/index.js";
 import type { Runtime } from "../runtime.js";
+import { resolveWorkerExtensionEntries } from "../spawn/extensions.js";
 import { buildWorkerArgv, buildWorkerEnv, spawnWorker } from "../spawn/launch.js";
+import { workerFailureMessage } from "../spawn/stderr.js";
 import { readObserverResult, readWorkerCost, runCostPath, runResultPath } from "../spawn/runs.js";
 
 type TriggerCtx = {
@@ -303,13 +305,17 @@ export async function dispatchObserver(
 			model,
 			sessionName: `om-observer-${runId}`,
 			kickoffPrompt: instruction,
+			// Resolved in the MASTER against the master cwd (the worker's cwd is the memory
+			// root). One shared list for both roles and the tier-2 fallback: a worker needs
+			// whichever provider its own --model names plus any fallback chain member.
+			workerExtensions: resolveWorkerExtensionEntries(runtime.config.workerExtensions, runtime.masterCwd),
 		});
 		const env = buildWorkerEnv("observer", { memoryRoot: runtime.memoryRoot, runId, tier });
 		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, stdin: stdinPayload, signal: controller.signal });
 		// Capture cost before the exit-code check so a partial run's spend is still recorded.
 		recordWorkerCost(pi, runtime, ctx, "observer", runId);
 		if (exit.code !== 0) {
-			throw new Error(`observer exited with code ${exit.code}${exit.stderr ? `: ${exit.stderr.trim().slice(0, 200)}` : ""}`);
+			throw new Error(workerFailureMessage("observer", exit));
 		}
 
 		const result = readObserverResult(runResultPath(runtime.memoryRoot, runId));

@@ -89,6 +89,13 @@ export class Runtime {
 	lastWorkerError: string | undefined;
 
 	/**
+	 * The MASTER session's cwd (ctx.cwd), captured together with the config load in
+	 * ensureConfig. Relative `workerExtensions` entries resolve against it — the worker's cwd
+	 * is the memory root, so relative entries must never reach pi as-is.
+	 */
+	masterCwd = "";
+
+	/**
 	 * Whether the last compaction waited for in-flight observers or skipped the wait (fast path:
 	 * no in-flight observer could affect the rendered block). Surfaced by /om:status.
 	 */
@@ -140,6 +147,7 @@ export class Runtime {
 
 	ensureConfig(cwd: string): void {
 		if (this.configLoaded) return;
+		this.masterCwd = cwd;
 		this.config = loadConfig(cwd);
 		this.configLoaded = true;
 	}

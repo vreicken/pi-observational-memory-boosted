@@ -49,6 +49,14 @@ export function buildWorkerArgv(opts: {
 	sessionName: string;
 	kickoffPrompt: string;
 	agentExtensionPath?: string;
+	/**
+	 * Pre-resolved `om.workerExtensions` entries (see resolveWorkerExtensionEntries) — passed
+	 * as `-e <entry>` pairs BEFORE the agent extension entry, while `-ne` is retained so
+	 * discovered/configured/builtin/package extensions stay excluded. Resolution happens in
+	 * the master; this opt receives absolute paths / package-root dirs / `builtin:` values
+	 * only. Empty/undefined = byte-identical argv to the static-provider shape.
+	 */
+	workerExtensions?: string[];
 }): string[] {
 	const pi = resolvePiBinary();
 	const args = [
@@ -62,6 +70,9 @@ export function buildWorkerArgv(opts: {
 		modelArg(opts.model),
 	];
 	if (opts.model.thinking) args.push("--thinking", opts.model.thinking);
+	// Whitelist first, then the agent extension: explicit -e paths still load under -ne
+	// (resource-loader.js:424), so each whitelisted provider package resolves its models.
+	for (const entry of opts.workerExtensions ?? []) args.push("-e", entry);
 	args.push("-e", opts.agentExtensionPath ?? AGENT_EXTENSION_PATH);
 	args.push("-n", opts.sessionName);
 	args.push("-p", opts.kickoffPrompt);
