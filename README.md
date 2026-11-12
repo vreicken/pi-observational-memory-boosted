@@ -42,7 +42,12 @@ consolidator draining the oldest observations into durable per-session memory fi
 - **Observer clock** (`turn_end` / `agent_start`): every `chunkTokens` of new raw history,
   cut a fixed-token slice and fire an observer subprocess. Observers are embarrassingly
   parallel pure mappers (capped by `observerConcurrency`); each commits its own
-  `coversUpToId` watermark, so out-of-order completion is fine.
+  `coversUpToId` watermark, so out-of-order completion is fine. An engagement floor
+  (`observeFromTokens`) keeps the clock fully idle until raw history crosses it — crossing
+  observes the whole pre-floor backlog from the first unobserved slice, so short sessions
+  pay for no observers at all; keep the floor well below `compactAtContextTokens`
+  (engage ~60–80k, compact at 150k) so observers drain the backlog before the first
+  compaction.
 - **Observation** = `{ timestamp, content, tokenCount }`. The precise event-`timestamp`
   doubles as the id; the orchestrator re-derives a unique, second-resolution id at commit
   (the observer only emits minute resolution).
@@ -117,6 +122,7 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "enabledByDefault": true,            // gate default for sessions with no /om override
     "chunkTokens": 5000,
     "chunkOverlapTokens": 0,
+    "observeFromTokens": 68000,         // raw-history floor the observer clock engages at (0 = observe from the first chunk); keep well below compactAtContextTokens
     "poolTargetTokens": 10000,           // buffer drains back toward this after consolidation
     "consolidateAtPoolTokens": 20000,    // pool size that triggers a consolidation (200% of target)
     "compactAtContextTokens": 100000,    // tune per model

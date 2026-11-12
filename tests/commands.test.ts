@@ -436,3 +436,43 @@ describe("registerStatusCommand — coverage cliff lines (T3 AC2c)", () => {
 		expect(notifications[0].message).not.toContain("coverage cliff");
 	});
 });
+
+describe("registerStatusCommand — engagement floor display", () => {
+	it("shows the engagement countdown on the observer-clock line while disengaged", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		// DEFAULTS floor (68k); the branch's 10k raw tokens sit below it → clock disengaged.
+		registerStatusCommand(pi, runtime);
+		const branch: TestEntry[] = [rawMessage("u1", "x".repeat(40000))];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("next observer: clock disengaged — engages at 68,000 tok (58,000 to go)");
+	});
+
+	it("shows the normal chunk countdown once engaged (floor 0 = today's line)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.observeFromTokens = 0;
+		registerStatusCommand(pi, runtime);
+		const branch: TestEntry[] = [rawMessage("u1", "x".repeat(40000))];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("next observer: 10,000 / 10,000 tok");
+	});
+});

@@ -6,6 +6,7 @@ import {
 	omissionTargetIds,
 	poolTokens,
 	promotableObservations,
+	rawTokensAfterIndex,
 	rawTokensSinceObservationCoverage,
 	sumSessionCost,
 	unresolvedCliffs,
@@ -29,6 +30,11 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			const branch = ctx.sessionManager.getBranch() as Entry[];
 			const folded = foldLedger(branch);
 			const sinceObservation = rawTokensSinceObservationCoverage(branch);
+			// Engagement floor (observeFromTokens): while the branch's total raw tokens sit below the
+			// floor the observer clock is disengaged — this line shows the engagement countdown
+			// instead of the chunk countdown (same stateless rawTotal the footer gauge uses).
+			const rawTotal = rawTokensAfterIndex(branch, -1);
+			const disengaged = rawTotal < runtime.config.observeFromTokens;
 			const contextTokens = ctx.getContextUsage?.()?.tokens ?? null;
 			const pool = poolTokens(folded.activeObservations);
 			// Raw/promotable split (T4 display decision): the raw buffer can legitimately sit
@@ -62,7 +68,9 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`om status`,
 				`  observers in flight: ${runtime.observersInFlight.size} / ${runtime.config.observerConcurrency}`,
 				`  active observations: ${folded.activeObservations.length}`,
-				`  next observer: ${sinceObservation.toLocaleString()} / ${runtime.config.chunkTokens.toLocaleString()} tok`,
+				`  next observer: ${disengaged
+					? `clock disengaged — engages at ${runtime.config.observeFromTokens.toLocaleString()} tok (${(runtime.config.observeFromTokens - rawTotal).toLocaleString()} to go)`
+					: `${sinceObservation.toLocaleString()} / ${runtime.config.chunkTokens.toLocaleString()} tok`}`,
 				...(cliffs.length === 0
 					? []
 					: cliffs.map(

@@ -59,7 +59,7 @@ type Env = {
 	appended: Array<{ customType: string; data: unknown }>;
 };
 
-function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: string }; thinkingLevel?: string }): Env {
+function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: string }; thinkingLevel?: string; observeFromTokens?: number }): Env {
 	const runtime = new Runtime();
 	runtime.enabled = true;
 	runtime.configLoaded = true;
@@ -67,6 +67,9 @@ function makeEnv(opts: { branch: TestEntry[]; model?: { provider: string; id: st
 	// Small budget so "below one chunkTokens" backlog shapes are trivial to build; the tail
 	// entries of holeBranch stay far below one chunk on purpose.
 	runtime.config.chunkTokens = 100;
+	// Floor off by default: the suites below pin the ungated clock; the engagement floor has
+	// its own describe (opts.observeFromTokens opts into it).
+	runtime.config.observeFromTokens = opts.observeFromTokens ?? 0;
 
 	const branch = opts.branch;
 	const appended: Array<{ customType: string; data: unknown }> = [];
@@ -425,5 +428,91 @@ describe("declared (cliffed) regions are structurally invisible to automatic dis
 		// is below the chunk budget, so no fresh dispatch follows either.
 		expect(spawnWorker).not.toHaveBeenCalled();
 		expect(env.appended).toEqual([]);
+	});
+});
+
+describe("engagement floor (observeFromTokens)", () => {
+	beforeEach(() => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+	});
+
+	it("no spawn below the floor even with a full chunkTokens backlog (clock entirely off)", async () => {
+		// Two 100-token chunks = 200 raw tokens: a full fresh backlog for chunkTokens 100 that
+		// the ungated clock would dispatch immediately. Below the floor nothing spawns.
+		const branch = [chunk("raw-1...", 400), chunk("raw-2...", 400)];
+		const env = makeEnv({ branch, observeFromTokens: 1_000 });
+		await env.runtime.whenObserversIdle();
+
+		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(env.appended).toEqual([]);
+		expect(env.runtime.dispatchedCoversUpToId).toBeUndefined();
+	});
+
+	it("a pre-floor pending hole is NOT re-dispatched while disengaged (the whole clock is off)", async () => {
+		// holeBranch() carries a committed hole (raw-6) the ungated clock re-attempts on the
+		// first boundary. Below the floor the clock is OFF ENTIRELY — holes included — so zero
+		// spawns and no pending bookkeeping; the crossing pass covers the hole naturally.
+		const env = makeEnv({ branch: holeBranch(), observeFromTokens: 1_000 });
+		await env.runtime.whenObserversIdle();
+
+		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(env.appended.filter((a) => a.customType === "om.observations.pending")).toHaveLength(0);
+		expect(env.runtime.dispatchedCoversUpToId).toBeUndefined();
+	});
+
+	it("crossing the floor engages the clock: dispatch starts from the first unobserved slice", async () => {
+		// Three 100-token chunks = 300 raw ≥ floor 150: the crossing pass observes the whole
+		// pre-floor backlog, starting at the branch start — no cliff, no coverage gap.
+		const branch = [chunk("raw-1...", 400), chunk("raw-2...", 400), chunk("raw-3...", 400)];
+		const env = makeEnv({ branch, observeFromTokens: 150 });
+		await env.runtime.whenObserversIdle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(3);
+		const promptOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv.at(-1));
+		// First slice starts at the branch start (the pre-floor region IS observed), each
+		// slice truncates at its own chunk boundary.
+		expect(promptOf(0)).toContain("raw-1...".repeat(4));
+		expect(promptOf(0)).not.toContain("raw-2...".repeat(4));
+	});
+
+	it("engaged steady-state is byte-identical to the ungated clock (floor already crossed)", async () => {
+		const branch = holeBranch();
+		const floored = makeEnv({ branch, observeFromTokens: 50 });
+		await floored.runtime.whenObserversIdle();
+		const ungated = makeEnv({ branch: holeBranch(), observeFromTokens: 0 });
+		await ungated.runtime.whenObserversIdle();
+
+		// Same spawn count and same first-slice selection as the floor-0 baseline.
+		expect(vi.mocked(spawnWorker).mock.calls.length).toBeGreaterThan(0);
+		expect(floored.runtime.dispatchedCoversUpToId).toBe(ungated.runtime.dispatchedCoversUpToId);
+		const promptOf = (call: number) => String((vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv.at(-1));
+		expect(promptOf(0)).toContain("raw-6...".repeat(4));
+	});
+
+	it("floor 0 is today's behavior: the clock engages from the very first chunk", async () => {
+		const env = makeEnv({ branch: [chunk("raw-1...", 400)], observeFromTokens: 0 });
+		await env.runtime.whenObserversIdle();
+
+		// A single 100-token chunk is a full chunkTokens backlog → one fresh dispatch.
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+	});
+
+	it("the gate is stateless per boundary: a rewind dropping raw total below the floor disengages again", async () => {
+		const branch: TestEntry[] = [chunk("raw-1...", 400), chunk("raw-2...", 400), chunk("raw-3...", 400)];
+		const env = makeEnv({ branch, observeFromTokens: 150 });
+		await env.runtime.whenObserversIdle();
+		expect(spawnWorker).toHaveBeenCalledTimes(3);
+
+		// /tree rewind: the branch shrinks back to a single 100-token chunk — 100 < floor 150,
+		// so the recomputed total disengages the clock again (coverage/pendings rewind with the
+		// branch; nothing durable to consult).
+		vi.mocked(spawnWorker).mockClear();
+		branch.splice(1);
+		evaluateObserverTriggers(env.pi, env.runtime, env.ctx as never);
+		await env.runtime.whenObserversIdle();
+
+		// No durable engagement state to consult — the recomputed total gates the clock.
+		expect(spawnWorker).not.toHaveBeenCalled();
 	});
 });

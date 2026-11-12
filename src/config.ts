@@ -14,6 +14,17 @@ export interface Config {
 	chunkTokens: number;
 	/** Overlap between adjacent chunks; default 0 in v1. */
 	chunkOverlapTokens: number;
+	/**
+	 * Engagement floor for the observer clock: raw-history token total at which the clock engages.
+	 * While the branch's total raw tokens sit below this floor the clock is fully disengaged — no
+	 * dispatch, no worker spawns, no spend. Crossing the floor engages it and the whole pre-floor
+	 * backlog is observed from the first unobserved slice, exactly as the ungated clock would have.
+	 * Stateless per boundary (raw totals only grow — pi never deletes raw entries), so no durable
+	 * state; a /tree rewind that drops the total below the floor disengages again. 0 disables the
+	 * floor (observe from the first chunk). Keep well below compactAtContextTokens so observers
+	 * drain the backlog before the first compaction.
+	 */
+	observeFromTokens: number;
 	/** Target size of the active observation pool; the buffer drains back toward this after consolidation. */
 	poolTargetTokens: number;
 	/** Active-pool token count that triggers a consolidation (200% of target). */
@@ -65,6 +76,7 @@ export interface Config {
 export const DEFAULTS: Config = {
 	chunkTokens: 10_000,
 	chunkOverlapTokens: 0,
+	observeFromTokens: 68_000,
 	poolTargetTokens: 10_000,
 	consolidateAtPoolTokens: 15_000,
 	compactAtContextTokens: 150_000,
@@ -121,6 +133,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	const numberKeys = [
 		"chunkTokens",
 		"chunkOverlapTokens",
+		"observeFromTokens",
 		"poolTargetTokens",
 		"consolidateAtPoolTokens",
 		"compactAtContextTokens",
@@ -136,6 +149,8 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	}
 	// chunkOverlapTokens may legitimately be 0.
 	if (value.chunkOverlapTokens === 0) normalized.chunkOverlapTokens = 0;
+	// observeFromTokens may legitimately be 0 — the floor disabled (observe from the first chunk).
+	if (value.observeFromTokens === 0) normalized.observeFromTokens = 0;
 	if (typeof value.resumeAfterMidRunCompaction === "boolean")
 		normalized.resumeAfterMidRunCompaction = value.resumeAfterMidRunCompaction;
 	if (typeof value.enabledByDefault === "boolean") normalized.enabledByDefault = value.enabledByDefault;

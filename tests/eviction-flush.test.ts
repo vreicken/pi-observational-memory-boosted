@@ -352,6 +352,8 @@ describe("observer commit selects eviction candidates from the exact committed s
 		// filler that puts the span outside the verbatim-tail window is itself larger than the
 		// default chunk budget, and a 10k chunk clock would fire a second observer for it.
 		runtime.config.chunkTokens = 15_000;
+		// Floor off: these tests pin the ungated dispatch/eviction behavior; the floor has its own suite.
+		runtime.config.observeFromTokens = 0;
 
 		// Record-less branch: the record arrives only when THIS run's commit lands (via the
 		// appendEntry stub that grows the branch), matching the real commit sequence.

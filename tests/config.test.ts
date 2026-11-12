@@ -138,3 +138,29 @@ describe("modelChainFor — the runtime [config → session] two-tier chain", ()
 		expect(modelChainFor("observer", config, session).fallback).not.toHaveProperty("thinking");
 	});
 });
+
+describe("loadConfig — observeFromTokens (engagement floor)", () => {
+	it("defaults to 68k (owner setting) — short sessions pay for no observers until they cross it", () => {
+		expect(DEFAULTS.observeFromTokens).toBe(68_000);
+		expect(loadConfig(cwd).observeFromTokens).toBe(68_000);
+	});
+
+	it("accepts a positive integer from the settings namespace", () => {
+		writeSettings({ observeFromTokens: 80_000 });
+		expect(loadConfig(cwd).observeFromTokens).toBe(80_000);
+	});
+
+	it("accepts an explicit 0 — the floor disabled (observe from the first chunk)", () => {
+		writeSettings({ observeFromTokens: 0 });
+		expect(loadConfig(cwd).observeFromTokens).toBe(0);
+	});
+
+	it("ignores junk values (negative, float, non-number) — they fall back to the default, never to 0", () => {
+		writeSettings({ observeFromTokens: -5 });
+		expect(loadConfig(cwd).observeFromTokens).toBe(68_000);
+		writeSettings({ observeFromTokens: 1.5 });
+		expect(loadConfig(cwd).observeFromTokens).toBe(68_000);
+		writeSettings({ observeFromTokens: "80k" });
+		expect(loadConfig(cwd).observeFromTokens).toBe(68_000);
+	});
+});

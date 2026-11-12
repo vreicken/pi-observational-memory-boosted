@@ -147,6 +147,31 @@ export class Runtime {
 	/** Recompute the live footer gauges (next-observer + pool + context) from the current branch. */
 	refreshFooterGauges(branch: Entry[], contextTokens?: number | null): void {
 		if (!this.enabled) return;
+		// Engagement floor (observeFromTokens): while the branch's TOTAL raw tokens sit below the
+		// floor the observer clock is disengaged — the "next observer" gauge renders the engagement
+		// countdown (raw total → floor) instead of the chunk countdown from the covered-prefix tip.
+		// This decision lives HERE, not in the callers: refreshFooterGauges runs from every path
+		// (session_start, /om on, the trigger's idle path, a finished observer) and all of them must
+		// render the disengaged countdown. Same stateless reasoning as the dispatch gate: raw totals
+		// only grow (pi never deletes raw entries), so once crossed the gauge never returns to the
+		// countdown; a /tree rewind that drops the total below the floor disengages the display again
+		// with the branch.
+		const rawTotal = rawTokensAfterIndex(branch, -1);
+		if (rawTotal < this.config.observeFromTokens) {
+			this.status.setGauges({
+				nextValue: rawTotal,
+				nextMax: this.config.observeFromTokens,
+				// The pool gauge is the consolidator CLOCK (T4): it reflects the PROMOTABLE pool —
+				// the trigger's actual input — so a raw buffer ballooning behind an unresolved hole
+				// reads honestly as "not consolidating yet", not as a clock past its threshold.
+				// The full raw buffer is visible via /om:status's raw/promotable split.
+				poolValue: poolTokens(promotableObservations(branch).observations),
+				poolMax: this.config.consolidateAtPoolTokens,
+				ctxValue: contextTokens ?? 0,
+				ctxMax: this.config.compactAtContextTokens,
+			});
+			return;
+		}
 		this.status.setGauges({
 			// The "next observer" gauge reads from the COVERED PREFIX tip (T3, AC6) — not the
 			// hole-blind latest-coverage index: under an open hole the clock now counts only raw

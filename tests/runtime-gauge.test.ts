@@ -13,11 +13,13 @@ import {
 // 40 chars ⇒ 10 estimated tokens per source message.
 const body = "x".repeat(40);
 
-function enabledRuntime(chunkTokens = 20): Runtime {
+function enabledRuntime(chunkTokens = 20, observeFromTokens = 0): Runtime {
 	const runtime = new Runtime();
 	runtime.enabled = true;
 	runtime.configLoaded = true;
 	runtime.config.chunkTokens = chunkTokens;
+	// Floor off by default: the suites below pin the ungated gauge; the floor has its own describe.
+	runtime.config.observeFromTokens = observeFromTokens;
 	return runtime;
 }
 
@@ -95,5 +97,49 @@ describe("refreshFooterGauges — next-observer gauge (T3 AC6)", () => {
 		runtime.refreshFooterGauges(holeBranch(), null);
 		expect(spy).not.toHaveBeenCalled();
 		spy.mockRestore();
+	});
+});
+
+describe("refreshFooterGauges — engagement floor (observeFromTokens)", () => {
+	/** Raw total = 20 tok (two 10-token messages); floor options per test. */
+	function smallBranch(): TestEntry[] {
+		return [rawMessage("raw-1", body), rawMessage("raw-2", body)];
+	}
+
+	it("below the floor the gauge renders the engagement countdown (rawTotal → floor), not the chunk countdown", () => {
+		const runtime = enabledRuntime(20, 100);
+		const spy = vi.spyOn(runtime.status, "setGauges");
+		runtime.refreshFooterGauges(smallBranch(), null);
+		const gauges = spy.mock.calls.at(-1)?.[0];
+		spy.mockRestore();
+		// The engagement countdown: value is the whole raw total, max the floor — the existing
+		// 8-cell bar renders "34k to go" with zero status-controller changes.
+		expect(gauges).toMatchObject({ nextValue: 20, nextMax: 100 });
+	});
+
+	it("equality engages: rawTotal == floor renders the normal chunk countdown", () => {
+		const runtime = enabledRuntime(20, 20);
+		const spy = vi.spyOn(runtime.status, "setGauges");
+		runtime.refreshFooterGauges(smallBranch(), null);
+		const gauges = spy.mock.calls.at(-1)?.[0];
+		spy.mockRestore();
+		// Gate is `<` (rawTotal < floor), so the boundary token itself is engaged territory.
+		expect(gauges).toMatchObject({ nextValue: 20, nextMax: 20 });
+	});
+
+	it("above the floor the gauge is unchanged (chunk countdown from the covered-prefix tip)", () => {
+		const runtime = enabledRuntime(20, 10);
+		const branch = [
+			rawMessage("raw-1", body),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+			rawMessage("raw-2", body),
+		];
+		const spy = vi.spyOn(runtime.status, "setGauges");
+		runtime.refreshFooterGauges(branch, null);
+		const gauges = spy.mock.calls.at(-1)?.[0];
+		spy.mockRestore();
+		// raw-2 (10 tok) sits behind the covered-prefix tip — the engaged countdown is the
+		// hole-honest T3 AC6 number, not the raw total.
+		expect(gauges).toMatchObject({ nextValue: 10, nextMax: 20 });
 	});
 });

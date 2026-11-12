@@ -154,6 +154,23 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 	const ui = ctx.ui;
 	const sessionManager = ctx.sessionManager;
 
+	// Engagement floor (observeFromTokens): while the branch's TOTAL raw tokens sit below the
+	// floor the observer clock is OFF entirely — no fresh-region dispatch AND no hole
+	// re-dispatch (a pre-floor pending hole waits for the engagement pass; the crossing pass
+	// selects it naturally from the first unobserved slice, and its pending markers and pacing
+	// are untouched). Stateless per boundary: pi never deletes raw entries (compaction keeps
+	// the whole raw history), so the total grows monotonically — once crossed, crossed for
+	// good, no durable state, resume-safe. A /tree rewind that drops the total below the floor
+	// disengages again, and coverage/pendings rewind with the branch, so nothing is stranded.
+	// Default 0: a non-negative total is never < 0 → byte-identical to the ungated clock.
+	// Manual paths (/om:backfill, /om:compact, /om:consolidate) never pass through here and
+	// are deliberately NOT floored.
+	if (rawTokensAfterIndex(sessionManager.getBranch(), -1) < runtime.config.observeFromTokens) {
+		// Still refresh the gauges so the footer renders the engagement countdown while idle.
+		runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
+		return;
+	}
+
 	// Collect one start-toast line per dispatched chunk, then fire a single batched
 	// notify after the loop. Firing inside the loop would cause pi's showStatus() to
 	// replace the previous line — only the last toast would survive.

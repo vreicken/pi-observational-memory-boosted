@@ -352,4 +352,40 @@ describe("consolidator trigger", () => {
 			});
 		});
 	});
+
+	// The observer clock's engagement floor gates OBSERVER DISPATCH only. The consolidator's
+	// input (the promotable pool) only fills via committed observations, and observers never
+	// spawn below the floor — so a floor gate here would be redundant on live branches.
+	describe("engagement floor interaction (observeFromTokens)", () => {
+		beforeEach(() => {
+			vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
+		});
+
+		it("below the floor with zero observations: no spawn (empty pool can never trigger)", () => {
+			// Branch raw total (~10 tok) sits far below DEFAULTS.observeFromTokens (68k) — the
+			// observer clock would be disengaged here — but the consolidator needs no floor gate:
+			// with no observations the pool is empty and the threshold check suppresses it anyway.
+			const harness = register(makeHarness({ branch: ledgerBranch([], { withSourceEntries: true }) }));
+
+			evaluateConsolidatorTrigger(harness.pi, harness.runtime, harness.ctx);
+
+			expect(spawnWorker).not.toHaveBeenCalled();
+			expect(harness.runtime.consolidatorInFlight).toBe(false);
+		});
+
+		it("below the floor WITH promotable observations: still fires — the accepted edge, not a bug", async () => {
+			// A /tree rewind (or a resume) can leave committed observations on a branch whose raw
+			// total is now below the floor. Draining that already-purchased value is the honest
+			// reading of "pool only fills via observations" — the consolidator deliberately has NO
+			// floor gate; this test pins that non-gate.
+			const harness = register(makeHarness({ branch: ledgerBranch([OLD_OBS, NEW_OBS]) }));
+
+			evaluateConsolidatorTrigger(harness.pi, harness.runtime, harness.ctx);
+			await settleDispatch(harness);
+
+			expect(spawnWorker).toHaveBeenCalledTimes(1);
+			// The run settled and committed its tombstone bookkeeping on the branch.
+			expect(harness.appended).toHaveLength(1);
+		});
+	});
 });
