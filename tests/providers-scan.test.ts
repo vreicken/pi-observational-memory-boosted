@@ -8,6 +8,7 @@ import {
 	deriveWhitelistEntry,
 	describeCandidate,
 	extractProviderName,
+	filterUnseenEntries,
 	formatHitFiles,
 	type ProviderCandidate,
 	mergeWorkerExtensions,
@@ -181,6 +182,31 @@ describe("mergeWorkerExtensions", () => {
 		const merged = mergeWorkerExtensions([absolute], [variant], process.cwd());
 		if (process.platform === "win32") expect(merged).toEqual([absolute]);
 		else expect(merged).toEqual([absolute, variant]);
+	});
+});
+
+// ── filterUnseenEntries (membership-based pending — QA finding f1442237) ─────────────────
+
+describe("filterUnseenEntries", () => {
+	const cwd = process.cwd();
+
+	it("returns a genuinely new candidate even when the existing list holds resolved-equivalent duplicates", () => {
+		const agentDir = getAgentDir();
+		const absoluteDup = join(agentDir, "npm", "node_modules", "pkg-a");
+		// The exact QA repro: `mergeWorkerExtensions` of this pair + ["npm:pkg-b"] returns a
+		// list of length 2 — a length-derived pending would be [] and the new candidate would
+		// silently drop. Membership keeps it.
+		expect(filterUnseenEntries(["npm:pkg-a", absoluteDup], ["npm:pkg-b"], cwd, agentDir)).toEqual(["npm:pkg-b"]);
+		// And the merge itself stays a 2-entry list (the length the old slice logic trusted).
+		expect(mergeWorkerExtensions(["npm:pkg-a", absoluteDup], ["npm:pkg-b"], cwd, agentDir)).toEqual([
+			"npm:pkg-a",
+			"npm:pkg-b",
+		]);
+	});
+
+	it("dedupes additions among themselves and passes through an empty result", () => {
+		expect(filterUnseenEntries(["npm:pkg-a"], ["npm:pkg-a", "npm:pkg-b", "npm:pkg-a"], cwd)).toEqual(["npm:pkg-b"]);
+		expect(filterUnseenEntries(["npm:pkg-a"], ["npm:pkg-a"], cwd)).toEqual([]);
 	});
 });
 

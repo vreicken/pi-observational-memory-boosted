@@ -337,6 +337,17 @@ export function readProjectWorkerExtensions(cwd: string): string[] {
 }
 
 /**
+ * Fold an entry to its RESOLVED form for dedupe comparisons (see resolveWorkerExtensionEntries):
+ * `npm:` sugar and the absolute user-scope install path collapse to the same form; case-insensitive
+ * on Windows (NTFS paths), exact elsewhere.
+ */
+function resolvedEntryForm(entry: string, masterCwd: string, agentDir: string): string {
+	const [form] = resolveWorkerExtensionEntries([entry], masterCwd, agentDir);
+	const base = form ?? entry;
+	return isWindows() ? base.toLowerCase() : base;
+}
+
+/**
  * Merge additions into an existing whitelist, deduping by RESOLVED form
  * (`resolveWorkerExtensionEntries` semantics, case-insensitive on Windows). Existing
  * entries are preserved in place and win over additions.
@@ -347,12 +358,7 @@ export function mergeWorkerExtensions(
 	masterCwd: string,
 	agentDir: string = getAgentDir(),
 ): string[] {
-	const resolved = (entry: string): string => {
-		const [form] = resolveWorkerExtensionEntries([entry], masterCwd, agentDir);
-		const base = form ?? entry;
-		// Case-insensitive on Windows (NTFS paths); exact elsewhere.
-		return isWindows() ? base.toLowerCase() : base;
-	};
+	const resolved = (entry: string): string => resolvedEntryForm(entry, masterCwd, agentDir);
 	const seen = new Set<string>();
 	const merged: string[] = [];
 	for (const entry of existing) {
@@ -366,6 +372,31 @@ export function mergeWorkerExtensions(
 		merged.push(entry);
 	}
 	return merged;
+}
+
+/**
+ * The additions whose RESOLVED form is NOT already present in `existing`, deduped among
+ * themselves. MEMBERSHIP-based — never derive "what is new" from list lengths:
+ * `mergeWorkerExtensions` dedupes the existing list too, so `merged.slice(existing.length)`
+ * hides a genuinely new candidate whenever the existing list holds two entries with the
+ * same resolved form (e.g. a hand-edited list carrying both `npm:pkg-a` and its absolute
+ * user-scope path — the exact shape QA caught in the first implementation).
+ */
+export function filterUnseenEntries(
+	existing: readonly string[],
+	additions: readonly string[],
+	masterCwd: string,
+	agentDir: string = getAgentDir(),
+): string[] {
+	const seen = new Set(existing.map((entry) => resolvedEntryForm(entry, masterCwd, agentDir)));
+	const unseen: string[] = [];
+	for (const entry of additions) {
+		const form = resolvedEntryForm(entry, masterCwd, agentDir);
+		if (seen.has(form)) continue;
+		seen.add(form);
+		unseen.push(entry);
+	}
+	return unseen;
 }
 
 /**

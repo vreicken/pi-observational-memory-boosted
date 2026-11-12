@@ -13,12 +13,12 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { Runtime } from "../runtime.js";
 import {
 	describeCandidate,
+	filterUnseenEntries,
 	formatHitFiles,
 	type ProviderCandidate,
 	readGlobalWorkerExtensions,
 	readProjectWorkerExtensions,
 	scanProviderCandidates,
-	mergeWorkerExtensions,
 	writeGlobalWorkerExtensions,
 } from "../providers/scan.js";
 
@@ -61,7 +61,15 @@ export function registerReconnectProvidersCommand(pi: ExtensionAPI, runtime: Run
 			}
 
 			const agentDir = getAgentDir();
-			const existingGlobal = readGlobalWorkerExtensions(agentDir);
+			let existingGlobal: string[];
+			try {
+				existingGlobal = readGlobalWorkerExtensions(agentDir);
+			} catch (error) {
+				// readGlobalSettingsNamespace refuses to parse a corrupt settings file — same
+				// error-surfacing contract as the scan and write paths.
+				ctx.ui.notify(`om:reconnect-providers: read failed — ${error instanceof Error ? error.message : String(error)}`, "error");
+				return;
+			}
 			ctx.ui.notify(renderCandidateTable(candidates, existingGlobal, ctx.cwd).join("\n"), "info");
 
 			// Print-only mode: inspection, no write (and no shadow-warning noise).
@@ -76,14 +84,17 @@ export function registerReconnectProvidersCommand(pi: ExtensionAPI, runtime: Run
 				);
 			}
 
-			// Dedupe by resolved form against the CURRENT global list; existing entries always win.
-			const merged = mergeWorkerExtensions(
+			// Pending by RESOLVED-FORM MEMBERSHIP, never by list length: mergeWorkerExtensions
+			// dedupes the existing list too, so a duplicate-resolved existing pair would make a
+			// length-derived slice silently drop a genuinely new candidate (QA finding on the
+			// first implementation, task f1442237). The write path re-merges against a fresh
+			// read, so pending needs no further dedupe.
+			const pending = filterUnseenEntries(
 				existingGlobal,
 				candidates.map((candidate) => candidate.whitelistEntry),
 				ctx.cwd,
 				agentDir,
 			);
-			const pending = merged.slice(existingGlobal.length);
 			if (pending.length === 0) {
 				ctx.ui.notify("om:reconnect-providers: all candidates already whitelisted — nothing to add", "info");
 				return;

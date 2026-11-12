@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CompactOptions, ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 // consolidator-trigger spawns a worker subprocess; the command handler's contract is only that
 // it calls the trigger after lowering the threshold, so swap it for a spy.
@@ -11,24 +12,35 @@ vi.mock("../src/hooks/consolidator-trigger.js", () => ({
 }));
 
 // reconnect-providers' scan hits the real pi resolver and the real agent dir — swap the
-// scan module for stubs; the merge/write helpers are unit-tested in providers-scan.test.ts.
-vi.mock("../src/providers/scan.js", () => ({
-	scanProviderCandidates: vi.fn(),
-	readGlobalWorkerExtensions: vi.fn(() => []),
-	readProjectWorkerExtensions: vi.fn(() => []),
-	mergeWorkerExtensions: vi.fn((_existing: string[], additions: string[]) => [...additions]),
-	writeGlobalWorkerExtensions: vi.fn((_agentDir: string, additions: string[]) => ({ existing: [], merged: [...additions] })),
-	describeCandidate: vi.fn((c: { providerNames: string[]; sourceKind: string; whitelistEntry: string }) =>
-		`${c.providerNames.join(", ") || "(unextracted)"} — ${c.sourceKind} — ${c.whitelistEntry}`),
-	formatHitFiles: vi.fn(() => "hits"),
-}));
+// IMPURE pieces of the scan module for stubs, but keep the pure path-math helpers REAL:
+// the command's dedupe/no-op branches are exactly where the QA regression lived, so they
+// must run against the real merge/filter logic, not a mock of it.
+vi.mock("../src/providers/scan.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/providers/scan.js")>();
+	return {
+		...actual,
+		scanProviderCandidates: vi.fn(),
+		readGlobalWorkerExtensions: vi.fn((): string[] => []),
+		readProjectWorkerExtensions: vi.fn((): string[] => []),
+		writeGlobalWorkerExtensions: vi.fn(
+			(_agentDir: string, additions: readonly string[]): { existing: string[]; merged: string[] } => ({
+				existing: [],
+				merged: [...additions],
+			}),
+		),
+		mergeWorkerExtensions: vi.fn(actual.mergeWorkerExtensions),
+		filterUnseenEntries: vi.fn(actual.filterUnseenEntries),
+		describeCandidate: vi.fn(actual.describeCandidate),
+		formatHitFiles: vi.fn(() => "hits"),
+	};
+});
 
 import { registerCompactCommand } from "../src/commands/compact.js";
 import { registerConsolidateCommand } from "../src/commands/consolidate.js";
 import { registerReconnectProvidersCommand } from "../src/commands/reconnect-providers.js";
 import { registerStatusCommand } from "../src/commands/status.js";
 import { evaluateConsolidatorTrigger } from "../src/hooks/consolidator-trigger.js";
-import { scanProviderCandidates, writeGlobalWorkerExtensions, readGlobalWorkerExtensions, mergeWorkerExtensions, readProjectWorkerExtensions, type ProviderCandidate } from "../src/providers/scan.js";
+import { scanProviderCandidates, writeGlobalWorkerExtensions, readGlobalWorkerExtensions, readProjectWorkerExtensions, type ProviderCandidate } from "../src/providers/scan.js";
 import { Runtime } from "../src/runtime.js";
 import { assistantToolCallMessage, observation, observationsCliffEntry, observationsPendingEntry, observationsRecordedEntry, rawMessage, contextEditEntry, type TestEntry } from "./fixtures/session.js";
 
@@ -692,15 +704,48 @@ describe("registerReconnectProvidersCommand", () => {
 
 	it("stops with a no-op notice when every candidate is already whitelisted", async () => {
 		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		// Real filterUnseenEntries: the candidate's resolved form is already in the global list.
 		vi.mocked(readGlobalWorkerExtensions).mockReturnValue([candidate.whitelistEntry]);
-		// The real merge keeps the existing entry and appends nothing new.
-		vi.mocked(mergeWorkerExtensions).mockReturnValueOnce([candidate.whitelistEntry]);
 		const { handler } = makeCommand();
 		const { ctx, notifications, confirms } = stubCtx();
 		await handler.handler("", ctx as unknown as ExtensionCommandContext);
 		expect(confirms).toHaveLength(0);
 		expect(writeGlobalWorkerExtensions).not.toHaveBeenCalled();
 		expect(notifications.at(-1)?.message).toContain("all candidates already whitelisted");
+	});
+
+	it("writes the new candidate even when the global list holds resolved-equivalent duplicates (QA finding f1442237)", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([{ ...candidate, whitelistEntry: "npm:pkg-b" }]);
+		// The exact QA repro shape: a hand-edited list carrying both the npm: sugar and its
+		// absolute user-scope path (same resolved form). A length-derived pending would be []
+		// and the command would falsely announce "nothing to add".
+		const absoluteDup = join(getAgentDir(), "npm", "node_modules", "pkg-a");
+		vi.mocked(readGlobalWorkerExtensions).mockReturnValue(["npm:pkg-a", absoluteDup]);
+		const { handler } = makeCommand();
+		const { ctx, confirms } = stubCtx();
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(confirms).toHaveLength(1);
+		expect(confirms[0]?.message).toContain("npm:pkg-b");
+		expect(writeGlobalWorkerExtensions).toHaveBeenCalledWith(
+			getAgentDir(),
+			["npm:pkg-b"],
+			ctx.cwd,
+		);
+	});
+
+	it("surfaces a corrupt global settings.json as an error notification instead of rejecting", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		vi.mocked(readGlobalWorkerExtensions).mockImplementation(() => {
+			throw new Error("global settings.json is not valid JSON (C:/agent/settings.json): SyntaxError");
+		});
+		const { handler, reloadConfig } = makeCommand();
+		const { ctx, notifications, confirms } = stubCtx();
+		await expect(handler.handler("", ctx as unknown as ExtensionCommandContext)).resolves.toBeUndefined();
+		expect(notifications.at(-1)?.level).toBe("error");
+		expect(notifications.at(-1)?.message).toContain("read failed");
+		expect(confirms).toHaveLength(0);
+		expect(writeGlobalWorkerExtensions).not.toHaveBeenCalled();
+		expect(reloadConfig).not.toHaveBeenCalled();
 	});
 
 	it("lists the existing global entries in the candidate table", async () => {
