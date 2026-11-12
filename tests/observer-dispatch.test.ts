@@ -449,6 +449,26 @@ describe("engagement floor (observeFromTokens)", () => {
 		expect(env.runtime.dispatchedCoversUpToId).toBeUndefined();
 	});
 
+	it("keeps refreshing the footer gauge on the engagement countdown while disengaged", async () => {
+		// The early return must still call refreshFooterGauges: with the clock off, the gauge's
+		// engagement countdown is the only live signal, so it must not freeze on the last
+		// boundary's render. Without this pin the call could be dropped with the suite green.
+		const branch = [chunk("raw-1...", 400), chunk("raw-2...", 400)];
+		const env = makeEnv({ branch, observeFromTokens: 1_000 });
+		const setGauges = vi.spyOn(env.runtime.status, "setGauges");
+
+		// A second boundary event while still below the floor (~198 raw < 1,000).
+		evaluateObserverTriggers(env.pi, env.runtime, env.ctx as never);
+		await env.runtime.whenObserversIdle();
+
+		const gauges = setGauges.mock.calls.at(-1)?.[0];
+		setGauges.mockRestore();
+		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(gauges?.nextMax).toBe(1_000);
+		expect(gauges?.nextValue).toBeGreaterThan(0);
+		expect(gauges?.nextValue).toBeLessThan(1_000);
+	});
+
 	it("a pre-floor pending hole is NOT re-dispatched while disengaged (the whole clock is off)", async () => {
 		// holeBranch() carries a committed hole (raw-6) the ungated clock re-attempts on the
 		// first boundary. Below the floor the clock is OFF ENTIRELY — holes included — so zero
