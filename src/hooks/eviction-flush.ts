@@ -70,7 +70,6 @@ export function evaluateEvictionFlush(
 		windowTokens: runtime.config.evictionWindowTokens,
 		contextTokens,
 		compactLimit,
-		chunkTokens: runtime.config.chunkTokens,
 	});
 
 	const drafts = spans.flatMap(spanEvictionDrafts);

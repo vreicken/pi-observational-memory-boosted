@@ -10,10 +10,14 @@ export interface ConfiguredModel {
 }
 
 export interface Config {
-	/** Raw-history token size of one observation chunk (fixed boundary). */
+	/**
+	 * LEGACY display/margin knob (task 6090069b AC 5 — demoted, NOT deleted): the canonical
+	 * unit partition is kind-derived and config-immune, so no partition or dispatch path ever
+	 * reads this. Remaining uses are cosmetic/margin only: footer gauge max, timeline cell
+	 * width. Kept so existing settings files and gauge layouts keep working; a future
+	 * cleanup may remove it once the gauges are redesigned.
+	 */
 	chunkTokens: number;
-	/** Overlap between adjacent chunks; default 0 in v1. */
-	chunkOverlapTokens: number;
 	/**
 	 * Engagement floor for the observer clock: raw-history token total at which the clock engages.
 	 * While the branch's total raw tokens sit below this floor the clock is fully disengaged — no
@@ -106,7 +110,6 @@ export interface Config {
 
 export const DEFAULTS: Config = {
 	chunkTokens: 10_000,
-	chunkOverlapTokens: 0,
 	observeFromTokens: 68_000,
 	poolTargetTokens: 10_000,
 	consolidateAtPoolTokens: 15_000,
@@ -188,7 +191,6 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	const normalized: Partial<Config> = {};
 	const numberKeys = [
 		"chunkTokens",
-		"chunkOverlapTokens",
 		"observeFromTokens",
 		"poolTargetTokens",
 		"consolidateAtPoolTokens",
@@ -203,8 +205,6 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 		const normalizedValue = positiveIntegerOrUndefined(value[key]);
 		if (normalizedValue !== undefined) normalized[key] = normalizedValue;
 	}
-	// chunkOverlapTokens may legitimately be 0.
-	if (value.chunkOverlapTokens === 0) normalized.chunkOverlapTokens = 0;
 	// observeFromTokens may legitimately be 0 — the floor disabled (observe from the first chunk).
 	if (value.observeFromTokens === 0) normalized.observeFromTokens = 0;
 	if (typeof value.resumeAfterMidRunCompaction === "boolean")

@@ -6,7 +6,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 // The consolidator dispatch spawns a worker subprocess and reads its captured cost off disk;
 // both are stubbed (same shape as consolidator-trigger.test.ts) so the trigger's own
-// contract — prefix-conditioned trigger/fire, batch content, cliff fee notes — is what runs.
+// contract — scan-conditioned trigger/fire, batch content, exhausted-unit fee notes — is
+// what runs.
 vi.mock("../src/spawn/launch.js", () => ({
 	spawnWorker: vi.fn(),
 	buildWorkerArgv: vi.fn(() => ["stub-argv"]),
@@ -25,7 +26,6 @@ import {
 	evaluateConsolidatorTrigger,
 } from "../src/hooks/consolidator-trigger.js";
 import {
-	coveredPrefix,
 	foldLedger,
 	OM_OBSERVATIONS_DROPPED,
 	poolTokens,
@@ -62,7 +62,7 @@ function obs(ts: string, content: string, tokenCount = 10): TestObservation {
 	return observation(ts, { content, tokenCount });
 }
 
-/** Source entries raw-1..raw-N with DISTINCT timestamps, so cliff windows are comparable. */
+/** Source entries raw-1..raw-N with DISTINCT timestamps, so unit windows are comparable. */
 function rawChain(count: number): TestEntry[] {
 	const entries: TestEntry[] = [];
 	for (let i = 1; i <= count; i++) {
@@ -73,6 +73,46 @@ function rawChain(count: number): TestEntry[] {
 
 function recorded(id: string, coversUpToId: string, observations: TestObservation[]): TestEntry {
 	return observationsRecordedEntry(id, { observations, coversUpToId });
+}
+
+/** A cheap 1-token observation marking a unit observed without steering the batch. */
+function filler(i: number): TestObservation {
+	return obs(`2026-05-02T10:00:2${i}`, `filler ${i}`, 1);
+}
+
+type Hole = { unit: number; primary: number; fallback: number; outcome?: "failed" | "empty" };
+
+/**
+ * A lone-user unit chain (each raw message closes and opens its own canonical unit).
+ * Units in `marks` carry the given observations; units in `holes` carry a pending attempt
+ * marker; everything else gets a 1-token filler marker (observed). Units listed in `fresh`
+ * stay unobserved (a live gate).
+ */
+function unitBranch(
+	count: number,
+	marks: Record<number, TestObservation[]>,
+	holes: Hole[] = [],
+	fresh: number[] = [],
+): TestEntry[] {
+	const branch = rawChain(count);
+	for (let i = 1; i <= count; i++) {
+		if (fresh.includes(i)) continue;
+		const mark = marks[i];
+		if (mark) branch.push(recorded(`om-${i}`, `raw-${i}`, mark));
+		const hole = holes.find((h) => h.unit === i);
+		if (hole) {
+			branch.push(
+				observationsPendingEntry(`pending-${i}`, {
+					coversUpToId: `raw-${i}`,
+					outcome: hole.outcome ?? "failed",
+					primaryAttempts: hole.primary,
+					fallbackAttempts: hole.fallback,
+				}),
+			);
+		}
+		if (!mark && !hole) branch.push(recorded(`om-${i}`, `raw-${i}`, [filler(i)]));
+	}
+	return branch;
 }
 
 function makeTriggerHarness(
@@ -125,23 +165,26 @@ afterEach(() => {
 });
 
 /**
- * The 8-case promotable-pool skeleton pinned by the research stage (task 2a95360e, draft
- * item 7) + the consumer wiring points. Shapes mirror tests/ledger.coverage.test.ts.
+ * The promotable-pool skeleton pinned by the research stage (task 2a95360e, draft item 7),
+ * re-based onto the canonical unit scan (task 6090069b AC 7): a LIVE hole (unobserved-under-
+ * cap or in-flight) gates; an EXHAUSTED unit no longer does — it renders a fee note instead.
  */
-describe("consolidator covered-prefix conditioning (T4)", () => {
-	it("case 1 — contiguous chain: every marker is in-prefix, so every observation is promotable", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(5),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "from chunk 2")]),
-			recorded("om-5", "raw-5", [obs("2026-05-02T10:05:01", "from chunk 5")]),
-		];
-		expect(coveredPrefix(branch).tipIndex).toBe(4); // raw-5
+describe("consolidator unit-scan conditioning (T4 re-based)", () => {
+	it("case 1 — observed chain: every unit is observed, so every observation is promotable", async () => {
+		const branch = unitBranch(5, {
+			2: [obs("2026-05-02T10:00:01", "from chunk 2")],
+			5: [obs("2026-05-02T10:05:01", "from chunk 5")],
+		});
+		// Branch order, not timestamp order — promotableObservations walks the branch.
 		const promotable = promotableObservations(branch);
 		expect(promotable.observations.map((o) => o.timestamp)).toEqual([
-			"2026-05-02T10:00:01",
-			"2026-05-02T10:05:01",
+			"2026-05-02T10:00:21", // filler 1
+			"2026-05-02T10:00:01", // from chunk 2
+			"2026-05-02T10:00:23", // filler 3
+			"2026-05-02T10:00:24", // filler 4
+			"2026-05-02T10:05:01", // from chunk 5
 		]);
-		expect(promotable.tokens).toBe(20);
+		expect(promotable.tokens).toBe(23);
 
 		// Drain respects selectPromotionOverflow: the OLDEST overflow carries, the newest stay.
 		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 15, poolTargetTokens: 10 });
@@ -151,101 +194,97 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 		expect(lastPrompt()).not.toContain("from chunk 5");
 	});
 
-	it("case 2 — 6-dies/7-commits: post-hole markers are BLOCKED, only the pre-hole markers drain", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-hole a")]),
-			recorded("om-5", "raw-5", [obs("2026-05-02T10:05:01", "pre-hole b")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a", 100)]),
-			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-hole b", 100)]),
-		];
-		// The prefix stalls at raw-5 (pending-6 blocks om-7 and om-8 positionally).
-		expect(coveredPrefix(branch).tipIndex).toBe(4);
+	it("case 2 — a LIVE hole gates: post-hole markers are BLOCKED, raw pressure never bypasses", async () => {
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-hole a", 5)],
+				5: [obs("2026-05-02T10:05:01", "pre-hole b", 5)],
+				7: [obs("2026-05-02T10:07:01", "post-hole a", 100)],
+				8: [obs("2026-05-02T10:08:01", "post-hole b", 100)],
+			},
+			[{ unit: 6, primary: 1, fallback: 0 }],
+		);
+		// The cutoff sits at the live unit raw-6: units 7/8 wait behind the gate.
 		expect(promotableObservations(branch).observations.map((o) => o.timestamp)).toEqual([
-			"2026-05-02T10:00:01",
-			"2026-05-02T10:05:01",
+			"2026-05-02T10:00:21", // filler 1
+			"2026-05-02T10:00:01", // pre-hole a
+			"2026-05-02T10:00:23", // filler 3
+			"2026-05-02T10:00:24", // filler 4
+			"2026-05-02T10:05:01", // pre-hole b
 		]);
 
-		// Trigger conditioning: the raw pool (220 tok) is far over the threshold, but the
-		// PROMOTABLE pool (10 tok) is under it — no consolidator spawns that could legally
-		// drain nothing. Raw-pool pressure never bypasses the prefix rule (owner ruling
+		// Trigger conditioning: the raw pool (213 tok) is far over the threshold, but the
+		// PROMOTABLE pool (13 tok) is under it — no consolidator spawns that could legally
+		// drain nothing. Raw-pool pressure never bypasses the gate rule (owner ruling
 		// 2026-11-11: Side B rejected, no bypass at any threshold).
 		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 20, poolTargetTokens: 50 });
 		evaluateConsolidatorTrigger(h.pi, h.runtime, h.ctx);
-		expect(poolTokens(foldLedger(branch).activeObservations)).toBe(220);
+		expect(poolTokens(foldLedger(branch).activeObservations)).toBe(213);
 		expect(spawnWorker).not.toHaveBeenCalled();
 		expect(h.runtime.consolidatorInFlight).toBe(false);
 	});
 
-	it("case 2b — a drain that IS legal under an open hole hands over ONLY in-prefix observations", async () => {
+	it("case 2b — a drain that IS legal under an open hole hands over ONLY gated-in observations", async () => {
 		// The end-to-end pin for the task's core claim: the trigger's THRESHOLD and its DRAIN SET
-		// are both prefix-conditioned. Case 2 proves the threshold side (raw over, promotable
-		// under → no spawn); this proves the batch side — a spawn that fires while the hole is
-		// open must not carry a single post-hole observation, and must tombstone only what it
-		// carried. Without this, a drain that reads the raw pool behind a promotable threshold
-		// would pass every other case here.
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [
-				obs("2026-05-02T10:00:01", "pre-hole a"),
-				obs("2026-05-02T10:00:02", "pre-hole b"),
-			]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a", 100)]),
-			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-hole b", 100)]),
-		];
-		// Promotable 20 tok crosses the 20-token threshold, so the consolidator DOES fire.
-		// Target 10 keeps the newest pre-hole observation; the older one drains.
+		// are both scan-conditioned. A spawn that fires while a live hole sits later in the
+		// branch must not carry a single gated-out observation, and must tombstone only what it
+		// carried.
+		const branch = unitBranch(
+			8,
+			{
+				1: [obs("2026-05-02T10:00:01", "pre-hole a", 10)],
+				2: [obs("2026-05-02T10:00:02", "pre-hole b", 10)],
+				3: [obs("2026-05-02T10:00:03", "pre-hole c", 10)],
+				5: [obs("2026-05-02T10:07:01", "post-hole a", 100)],
+				6: [obs("2026-05-02T10:08:01", "post-hole b", 100)],
+			},
+			[{ unit: 4, primary: 1, fallback: 0 }],
+			[7, 8],
+		);
+		// Promotable 30 tok crosses the 20-token threshold, so the consolidator DOES fire.
+		// Target 10 keeps the newest pre-hole observation; the older two drain.
 		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 20, poolTargetTokens: 10 });
 		evaluateConsolidatorTrigger(h.pi, h.runtime, h.ctx);
 		await settleDispatch(h);
 
 		const prompt = lastPrompt()!;
 		expect(prompt).toContain("pre-hole a");
-		expect(prompt).not.toContain("pre-hole b"); // kept in the buffer by the target
+		expect(prompt).toContain("pre-hole b");
+		expect(prompt).not.toContain("pre-hole c"); // kept in the buffer by the target
 		expect(prompt).not.toContain("post-hole a");
 		expect(prompt).not.toContain("post-hole b");
 
-		// The tombstone follows the batch, not the raw pool: only the drained pre-hole timestamp.
+		// The tombstone follows the batch, not the raw pool: only the drained timestamps.
 		const drops = h.appended.filter((entry) => entry.customType === OM_OBSERVATIONS_DROPPED);
 		expect(drops).toHaveLength(1);
 		expect(drops[0].data).toMatchObject({
-			observationTimestamps: ["2026-05-02T10:00:01"],
+			observationTimestamps: ["2026-05-02T10:00:01", "2026-05-02T10:00:02"],
 		});
-		// The blocked observations stay active — they are waiting, not consolidated.
+		// The gated observations stay active — they are waiting, not consolidated.
 		expect(foldLedger(branch).activeObservations.map((o) => o.timestamp)).toContain("2026-05-02T10:08:01");
 	});
 
-	it("case 3 — hole closed by retry (recorded at C == P): the tip jumps and the drained pool fires", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-hole")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a")]),
-			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-hole b")]),
-			// The late successful retry re-observes exactly the failed boundary (raw-6).
-			recorded("om-6", "raw-6", [obs("2026-05-02T10:06:01", "hole closed")]),
-		];
-		expect(coveredPrefix(branch).tipIndex).toBe(7); // raw-8
+	it("case 3 — hole closed by a late recorded marker: the scan releases the pool and the trigger fires", async () => {
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-hole")],
+				7: [obs("2026-05-02T10:07:01", "post-hole a")],
+				8: [obs("2026-05-02T10:08:01", "post-hole b")],
+			},
+			[{ unit: 6, primary: 1, fallback: 0 }],
+		);
+		// Before the retry the live hole gates everything behind it.
+		const gated = promotableObservations(branch);
+		expect(gated.observations.map((o) => o.timestamp)).not.toContain("2026-05-02T10:07:01");
+
+		// The late successful retry re-observes exactly the failed unit (recorded at raw-6):
+		// the pending marker loses the scan (observed wins), the cutoff jumps past raw-6.
+		branch.push(recorded("om-6-late", "raw-6", [obs("2026-05-02T10:06:02", "hole closed late")]));
 		const promotable = promotableObservations(branch);
-		expect(promotable.observations.map((o) => o.timestamp)).toHaveLength(4);
 		expect(promotable.observations.map((o) => o.timestamp)).toContain("2026-05-02T10:07:01");
+		expect(promotable.observations).toHaveLength(8);
 
 		// The next boundary event fires the trigger on the now-drainable pool.
 		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 20, poolTargetTokens: 30 });
@@ -254,34 +293,30 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 		expect(lastPrompt()).toContain("2026-05-02T10:00:01  pre-hole");
 	});
 
-	it("case 4 — cliff shape: the cliff extends the prefix and the batch carries the fee note", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-gap")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-2" }),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-gap a")]),
-			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-gap b")]),
-		];
-		expect(coveredPrefix(branch).tipIndex).toBe(7);
+	it("case 4 — exhausted unit: the batch carries the fee note and nothing gates", async () => {
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-gap")],
+				7: [obs("2026-05-02T10:07:01", "post-gap a")],
+				8: [obs("2026-05-02T10:08:01", "post-gap b")],
+			},
+			[{ unit: 6, primary: 2, fallback: 3 }],
+		);
+		// Exhausted units are honest accounting: everything promotes.
 		const promotable = promotableObservations(branch);
-		expect(promotable.observations).toHaveLength(3);
+		expect(promotable.observations).toHaveLength(7);
 
 		// Trigger is on the promotable pool and fires; target keeps only the newest obs so the
-		// handed batch spans the declared gap (pre-gap + post-gap observations).
+		// handed batch spans the exhausted window (pre-gap + post-gap observations).
 		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 20, poolTargetTokens: 10 });
 		evaluateConsolidatorTrigger(h.pi, h.runtime, h.ctx);
 		await settleDispatch(h);
 		const prompt = lastPrompt();
 
-		// ONE mechanical line, T3's single owner flavor, with the cliff's span timestamps.
+		// ONE mechanical line, the owner's single flavor, with the exhausted unit's span.
 		const noteLine =
-			"[coverage note] no observations exist for this window between 2026-05-02T10:02:00.000Z and 2026-05-02T10:06:00.000Z; observation attempts were exhausted";
+			"[coverage note] no observations exist for this window between 2026-05-02T10:06:00.000Z and 2026-05-02T10:06:00.000Z; observation attempts were exhausted";
 		expect(prompt).toContain(noteLine);
 		// Inserted between the pre-gap group and the post-gap group it precedes.
 		const noteAt = prompt!.indexOf(noteLine);
@@ -298,176 +333,179 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 	});
 
 	it("case 4b — a batch sitting entirely AFTER the window still gets the note, anchored at the head", () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-2" }),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-gap a")]),
-			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-gap b")]),
-		];
-		const promote = promotableObservations(branch).observations;
-		const notes = consolidatedBatchCoverageNotes(branch, promote);
+		const branch = unitBranch(
+			8,
+			{ 7: [obs("2026-05-02T10:07:01", "post-gap a")], 8: [obs("2026-05-02T10:08:01", "post-gap b")] },
+			[{ unit: 6, primary: 2, fallback: 3 }],
+		);
+		// A drain that kept only the post-window observations (legal: the batch is whatever the
+		// drain picked): the note rides at the batch head.
+		const batch = [obs("2026-05-02T10:07:01", "post-gap a"), obs("2026-05-02T10:08:01", "post-gap b")];
+		const notes = consolidatedBatchCoverageNotes(branch, batch);
 		expect(notes).toHaveLength(1);
 		// anchor undefined = batch head (the batch STARTS inside the discontinuity).
 		expect(notes[0].anchor).toBeUndefined();
 	});
 
 	it("case 4c — a batch sitting entirely BEFORE the window carries no note (it cannot narrate across it)", () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-gap")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-2" }),
-			// Post-window tail stays unobserved; nothing recorded past the window.
-		];
+		const branch = unitBranch(
+			8,
+			{ 2: [obs("2026-05-02T10:00:01", "pre-gap")] },
+			[{ unit: 6, primary: 2, fallback: 3 }],
+			[5, 7, 8],
+		);
 		const promote = promotableObservations(branch).observations;
-		expect(promote.map((o) => o.timestamp)).toEqual(["2026-05-02T10:00:01"]);
+		expect(promote.map((o) => o.timestamp)).toEqual([
+			"2026-05-02T10:00:21", // filler 1
+			"2026-05-02T10:00:01", // pre-gap
+			"2026-05-02T10:00:23", // filler 3
+			"2026-05-02T10:00:24", // filler 4
+		]);
 		expect(consolidatedBatchCoverageNotes(branch, promote)).toEqual([]);
 	});
 
-	it("case 4d — a superseded (backfilled) cliff produces no note, by derivation", () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-gap")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-2" }),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-gap a")]),
-			// Backfill success recorded at C == the cliff's coversIndex supersedes the cliff.
-			recorded("om-6", "raw-6", [obs("2026-05-02T10:06:01", "hole observed")]),
-		];
-		const promote = promotableObservations(branch).observations;
+	it("case 4d — a superseded exhausted unit produces no note, by derivation", () => {
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-gap")],
+				6: [obs("2026-05-02T10:06:01", "hole observed")],
+				7: [obs("2026-05-02T10:07:01", "post-gap a")],
+			},
+			[{ unit: 6, primary: 2, fallback: 3 }],
+			[8],
+		);
+		// The late recorded marker at raw-6 flips the scan to observed: no exhausted unit and
+		// no unresolved cliff remains — the note dissolves by derivation.
+		const promote = [obs("2026-05-02T10:06:01", "hole observed")];
 		expect(consolidatedBatchCoverageNotes(branch, promote)).toEqual([]);
 	});
 
-	it("case 4e — a cliff without a resolvable fromId reads its window start as 'the start'", () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			// Pre-shape cliff: no fromId — the span reads from the branch head.
-			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6" }),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-gap a")]),
-		];
-		const notes = consolidatedBatchCoverageNotes(branch, promotableObservations(branch).observations);
-		expect(notes).toHaveLength(1);
-		expect(notes[0].line).toContain("between the start and 2026-05-02T10:06:00.000Z");
-	});
-
-	it("case 4f — a batch spanning TWO unresolved cliffs carries one note per cliff, in branch order", () => {
-		// Multiple terminal boundaries can exhaust before an intervening compaction, so a single
-		// batch can cross more than one declared gap. Each gap gets its own line, in branch order.
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-gap a")]),
-			observationsPendingEntry("pending-4", {
-				coversUpToId: "raw-4",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			observationsCliffEntry("cliff-4", { coversUpToId: "raw-4", fromId: "raw-2" }),
-			recorded("om-5", "raw-5", [obs("2026-05-02T10:05:01", "between gaps")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-4" }),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-gap a")]),
-			recorded("om-8", "raw-8", [obs("2026-05-02T10:08:01", "post-gap b")]),
-		];
-		expect(coveredPrefix(branch).tipIndex).toBe(7);
-		const notes = consolidatedBatchCoverageNotes(branch, promotableObservations(branch).observations);
+	it("case 4e — a grandfathered cliff without a resolvable fromId reads its window start as 'the start'", () => {
+		const branch = unitBranch(
+			8,
+			{ 7: [obs("2026-05-02T10:07:01", "post-gap a")] },
+			[{ unit: 6, primary: 2, fallback: 3 }],
+			[8],
+		);
+		// Cursor-era declaration: no fromId — the span reads from the branch head. The
+		// exhausted-unit note AND the grandfathered cliff note both ride (ids differ by design).
+		const batch = [obs("2026-05-02T10:07:01", "post-gap a")];
+		branch.push(observationsCliffEntry("cliff-6", { coversUpToId: "raw-6" }));
+		const notes = consolidatedBatchCoverageNotes(branch, batch);
 		expect(notes).toHaveLength(2);
-		// Window 1 ends at raw-4 (10:04Z) → the note rides before the first later observation.
-		expect(notes[0].anchor).toBe("2026-05-02T10:05:01");
-		expect(notes[0].line).toContain("between 2026-05-02T10:02:00.000Z and 2026-05-02T10:04:00.000Z");
-		// Window 2 ends at raw-6 (10:06Z) → anchored before the first post-gap observation.
-		expect(notes[1].anchor).toBe("2026-05-02T10:07:01");
-		expect(notes[1].line).toContain("between 2026-05-02T10:04:00.000Z and 2026-05-02T10:06:00.000Z");
+		expect(notes.some((n) => n.line.includes("between the start and 2026-05-02T10:06:00.000Z"))).toBe(true);
 	});
 
-	it("case 5 — attribution is first-valid-record-wins: a later in-prefix duplicate never re-attributes", () => {
-		// Synthetic out-of-order shape (legal entries): true origin blocked forever, later
-		// duplicate inside the tip. The sharp pin — an attempt-duplicate must NOT rescue the
-		// observation out of the hole its true origin sits in.
-		const branch: TestEntry[] = [
-			...rawChain(10),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "early")]),
-			observationsPendingEntry("pending-8", {
-				coversUpToId: "raw-8",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			// True origin of X: recorded beyond the pending boundary — blocked (raw-9 > tip).
-			recorded("om-9", "raw-9", [obs("2026-05-02T10:09:01", "true origin", 100)]),
-			// LATER marker on the branch re-delivering the same timestamp, at a boundary the
-			// tip already covers: in-prefix under any attribution.
-			recorded("om-7b", "raw-7", [obs("2026-05-02T10:09:01", "attempt duplicate", 100)]),
+	it("case 4f — a batch spanning TWO exhausted windows carries one note per window, in branch order", () => {
+		// Multiple terminal boundaries can exhaust before an intervening compaction, so a single
+		// batch can cross more than one gap. Each window gets its own line, in branch order;
+		// the grandfathered cliffs ride after the scan-derived notes.
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-gap a")],
+				5: [obs("2026-05-02T10:05:01", "between gaps")],
+				7: [obs("2026-05-02T10:07:01", "post-gap a")],
+				8: [obs("2026-05-02T10:08:01", "post-gap b")],
+			},
+			[
+				{ unit: 4, primary: 2, fallback: 3 },
+				{ unit: 6, primary: 2, fallback: 3 },
+			],
+		);
+		branch.push(
+			observationsCliffEntry("cliff-4", { coversUpToId: "raw-4", fromId: "raw-2" }),
+			observationsCliffEntry("cliff-6", { coversUpToId: "raw-6", fromId: "raw-4" }),
+		);
+		const batch = [
+			obs("2026-05-02T10:00:01", "pre-gap a"),
+			obs("2026-05-02T10:05:01", "between gaps"),
+			obs("2026-05-02T10:07:01", "post-gap a"),
+			obs("2026-05-02T10:08:01", "post-gap b"),
 		];
-		expect(coveredPrefix(branch).tipIndex).toBe(6); // raw-7
-		const promotable = promotableObservations(branch);
-		expect(promotable.observations.map((o) => o.timestamp)).toEqual(["2026-05-02T10:00:01"]);
-		expect(promotable.tokens).toBe(10);
+		const notes = consolidatedBatchCoverageNotes(branch, batch);
+		expect(notes).toHaveLength(4);
+		// Exhausted units first: window 4 (10:04) → anchored before the between-gaps obs;
+		// window 6 (10:06) → anchored before the first post-gap observation.
+		expect(notes[0].anchor).toBe("2026-05-02T10:05:01");
+		expect(notes[0].line).toContain("between 2026-05-02T10:04:00.000Z and 2026-05-02T10:04:00.000Z");
+		expect(notes[1].anchor).toBe("2026-05-02T10:07:01");
+		expect(notes[1].line).toContain("between 2026-05-02T10:06:00.000Z and 2026-05-02T10:06:00.000Z");
+		// Then the grandfathered cliffs, in branch order.
+		expect(notes[2].anchor).toBe("2026-05-02T10:05:01");
+		expect(notes[2].line).toContain("between 2026-05-02T10:02:00.000Z and 2026-05-02T10:04:00.000Z");
+		expect(notes[3].anchor).toBe("2026-05-02T10:07:01");
+		expect(notes[3].line).toContain("between 2026-05-02T10:04:00.000Z and 2026-05-02T10:06:00.000Z");
 	});
 
-	it("case 5b — a stale/foreign marker (unresolvable coversUpToId) contributes no prefix evidence", () => {
-		const branch: TestEntry[] = [
-			...rawChain(3),
+	it("case 5 — attribution is first-valid-record-wins: a later marker under the gate never re-attributes", () => {
+		// Synthetic out-of-order shape (legal entries): true origin gated, later duplicate
+		// observed. The sharp pin — an attempt-duplicate must NOT rescue the observation out of
+		// the gate its true origin sits behind.
+		const branch = unitBranch(
+			10,
+			{
+				2: [obs("2026-05-02T10:00:01", "early")],
+				7: [obs("2026-05-02T10:07:01", "dup filler", 10)],
+				9: [obs("2026-05-02T10:09:01", "true origin", 100)],
+			},
+			[{ unit: 8, primary: 1, fallback: 0 }],
+			[10],
+		);
+		// Branch order matters for first-valid-wins: the true origin (om-9) sits EARLIER on the
+		// branch than the attempt-duplicate re-delivering the same timestamp at raw-7. Branch
+		// order, not unit order — the synthetic duplicate marker is appended last.
+		branch.push(recorded("om-7b", "raw-7", [obs("2026-05-02T10:09:01", "attempt duplicate", 100)]));
+		const promotable = promotableObservations(branch);
+		// Units 1-7 promote (early + fillers + dup filler); the 10:09:01 timestamp's FIRST valid
+		// origin is om-9 (unit raw-9, gated) — the later duplicate at raw-7 does not re-attribute.
+		expect(promotable.observations.map((o) => o.timestamp)).not.toContain("2026-05-02T10:09:01");
+		expect(promotable.observations.map((o) => o.timestamp)).toContain("2026-05-02T10:00:01");
+		expect(promotable.tokens).toBe(25);
+	});
+
+	it("case 5b — a stale/foreign marker (unresolvable coversUpToId) contributes no scan evidence", () => {
+		const branch = unitBranch(3, {
+			1: [obs("2026-05-02T10:00:21", "filler", 1)],
+			2: [obs("2026-05-02T10:02:01", "attributable")],
+		});
+		branch.push(
 			observationsRecordedEntry("om-foreign", {
 				observations: [obs("2026-05-02T10:01:01", "unattributable")],
 				coversUpToId: "not-on-this-branch",
 			}),
-			observationsRecordedEntry("om-2", {
-				observations: [obs("2026-05-02T10:02:01", "attributable")],
-				coversUpToId: "raw-2",
-			}),
-		];
+		);
 		const promotable = promotableObservations(branch);
-		expect(promotable.observations.map((o) => o.timestamp)).toEqual(["2026-05-02T10:02:01"]);
+		expect(promotable.observations.map((o) => o.timestamp)).toEqual([
+			"2026-05-02T10:00:21", // filler 1
+			"2026-05-02T10:02:01", // attributable
+			"2026-05-02T10:00:23", // filler 3
+		]);
 		// The foreign marker's observation stays in the raw folded pool (foldLedger sees it);
 		// it just never becomes promotable from that marker.
-		expect(foldLedger(branch).activeObservations).toHaveLength(2);
+		expect(foldLedger(branch).activeObservations).toHaveLength(4);
 	});
 
-	it("case 5c — a later in-prefix marker CAN deliver an observation whose first origin was foreign", () => {
-		const branch: TestEntry[] = [
-			...rawChain(3),
+	it("case 5c — a later observed marker CAN deliver an observation whose first origin was foreign", () => {
+		const branch = unitBranch(3, {
+			1: [obs("2026-05-02T10:00:21", "filler", 1)],
+			2: [obs("2026-05-02T10:01:01", "rescued")],
+		});
+		branch.push(
 			observationsRecordedEntry("om-foreign", {
 				observations: [obs("2026-05-02T10:01:01", "rescued")],
 				coversUpToId: "not-on-this-branch",
 			}),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:01:01", "rescued")]),
-		];
-		expect(promotableObservations(branch).observations).toHaveLength(1);
+		);
+		const promotable = promotableObservations(branch);
+		expect(promotable.observations.map((o) => o.content)).toContain("rescued");
+		expect(promotable.observations).toHaveLength(3);
 	});
 
 	it("case 6 — tombstone-only branch: no promotable pool, no spawn", () => {
-		const branch: TestEntry[] = [
-			...rawChain(3),
-		 observationsDroppedEntry("drop-1", { observationTimestamps: ["2026-05-02T10:00:01"], coversUpToId: "raw-1" }),
-		];
+		const branch = unitBranch(3, {}, [], [1, 2, 3]);
+		branch.push(observationsDroppedEntry("drop-1", { observationTimestamps: ["2026-05-02T10:00:01"], coversUpToId: "raw-1" }));
 		expect(promotableObservations(branch)).toEqual({ observations: [], tokens: 0 });
 		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 0, poolTargetTokens: 10 });
 		evaluateConsolidatorTrigger(h.pi, h.runtime, h.ctx);
@@ -476,18 +514,20 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 	});
 
 	it("case 7 — tombstones interleave: the promotable pool subtracts at timestamp level, aligned with fold", () => {
-		const branch: TestEntry[] = [
-			...rawChain(5),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "keep a"), obs("2026-05-02T10:00:02", "drop me")]),
-			observationsDroppedEntry("drop-1", {
-				observationTimestamps: ["2026-05-02T10:00:02"],
-				coversUpToId: "raw-2",
-			}),
-			recorded("om-5", "raw-5", [obs("2026-05-02T10:05:01", "keep b")]),
-		];
+		const branch = unitBranch(5, {
+			2: [obs("2026-05-02T10:00:01", "keep a"), obs("2026-05-02T10:00:02", "drop me")],
+			5: [obs("2026-05-02T10:05:01", "keep b")],
+		});
+		branch.push(observationsDroppedEntry("drop-1", { observationTimestamps: ["2026-05-02T10:00:02"], coversUpToId: "raw-2" }));
 		const promotable = promotableObservations(branch);
-		expect(promotable.observations.map((o) => o.content)).toEqual(["keep a", "keep b"]);
-		expect(promotable.tokens).toBe(20);
+		expect(promotable.observations.map((o) => o.content)).toEqual([
+			"filler 1",
+			"keep a",
+			"filler 3",
+			"filler 4",
+			"keep b",
+		]);
+		expect(promotable.tokens).toBe(23);
 		// Alignment with fold: the active raw buffer is exactly the promotable set here.
 		expect(foldLedger(branch).activeObservations.map((o) => o.timestamp)).toEqual(
 			promotable.observations.map((o) => o.timestamp),
@@ -495,25 +535,23 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 	});
 
 	it("case 8 — suppression then release: no spawn while the hole holds, spawn on the next event after it closes", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-hole")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a")]),
-		];
-		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 20, poolTargetTokens: 20 });
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-hole")],
+				7: [obs("2026-05-02T10:07:01", "post-hole a")],
+			},
+			[{ unit: 6, primary: 1, fallback: 0 }],
+			[8],
+		);
+		const h = makeTriggerHarness(branch, { consolidateAtPoolTokens: 30, poolTargetTokens: 20 });
 
 		evaluateConsolidatorTrigger(h.pi, h.runtime, h.ctx);
-		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(spawnWorker).not.toHaveBeenCalled(); // promotable 24 tok < 30 threshold
 		expect(h.runtime.consolidatorInFlight).toBe(false);
 
-		// The hole closes (late successful retry at C == P commits after the trigger check).
-		branch.push(recorded("om-6", "raw-6", [obs("2026-05-02T10:06:01", "hole closed")]));
+		// The hole closes (late successful retry commits after the trigger check).
+		branch.push(recorded("om-6-late", "raw-6", [obs("2026-05-02T10:06:01", "hole closed")]));
 
 		evaluateConsolidatorTrigger(h.pi, h.runtime, h.ctx);
 		await settleDispatch(h);
@@ -521,9 +559,8 @@ describe("consolidator covered-prefix conditioning (T4)", () => {
 	});
 });
 
-
 /**
- * Consumer wiring points (T4 research item 7 but outside the 8-case skeleton): the footer
+ * Consumer wiring points (T4 research item 7 but outside the case skeleton): the footer
  * pool gauge, /om:status's raw/promotable split, and /om:consolidate's manual path — all
  * presentational or plumbing on top of the same promotable-pool derivation.
  */
@@ -571,46 +608,41 @@ describe("consumer wiring — displays and /om:consolidate (T4 scope)", () => {
 	}
 
 	it("footer pool gauge reflects the PROMOTABLE pool, not the raw pool", () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-hole")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a", 100)]),
-		];
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-hole")],
+				7: [obs("2026-05-02T10:07:01", "post-hole a", 100)],
+			},
+			[{ unit: 6, primary: 1, fallback: 0 }],
+			[8],
+		);
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;
-		expect(gaugePoolValue(runtime, branch)).toBe(10);
+		expect(gaugePoolValue(runtime, branch)).toBe(14);
 	});
 
 	it("footer pool gauge shows the whole buffer on a hole-free chain (promotable == raw)", () => {
-		const branch: TestEntry[] = [
-			...rawChain(4),
-			recorded("om-4", "raw-4", [obs("2026-05-02T10:04:01", "a"), obs("2026-05-02T10:04:02", "b")]),
-		];
+		const branch = unitBranch(4, {
+			4: [obs("2026-05-02T10:04:01", "a"), obs("2026-05-02T10:04:02", "b")],
+		});
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;
-		expect(gaugePoolValue(runtime, branch)).toBe(20);
+		expect(gaugePoolValue(runtime, branch)).toBe(23);
 	});
 
-	it("/om:status splits raw vs promotable when a hole gates the prefix", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-hole")]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a", 100)]),
-		];
+	it("/om:status splits raw vs promotable when a live hole gates the drain", async () => {
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-hole")],
+				7: [obs("2026-05-02T10:07:01", "post-hole a", 100)],
+			},
+			[{ unit: 6, primary: 1, fallback: 0 }],
+			[8],
+		);
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;
@@ -623,15 +655,14 @@ describe("consumer wiring — displays and /om:consolidate (T4 scope)", () => {
 		await handlers.get("om:status")!("", statusContext(branch, tempRoots.at(-1)!, notifications));
 
 		const report = notifications[0].message;
-		expect(report).toContain("pool: 110 tok");
-		expect(report).toContain("promotable: 10 tok — 100 tok waits behind an unresolved coverage hole");
+		expect(report).toContain("pool: 114 tok");
+		expect(report).toContain("promotable: 14 tok — 100 tok waits behind an unresolved coverage hole");
 	});
 
 	it("/om:status shows no promotable split on a hole-free chain", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(4),
-			recorded("om-4", "raw-4", [obs("2026-05-02T10:04:01", "a"), obs("2026-05-02T10:04:02", "b")]),
-		];
+		const branch = unitBranch(4, {
+			4: [obs("2026-05-02T10:04:01", "a"), obs("2026-05-02T10:04:02", "b")],
+		});
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;
@@ -644,26 +675,26 @@ describe("consumer wiring — displays and /om:consolidate (T4 scope)", () => {
 		await handlers.get("om:status")!("", statusContext(branch, tempRoots.at(-1)!, notifications));
 
 		const report = notifications[0].message;
-		expect(report).toContain("pool: 20 tok");
+		expect(report).toContain("pool: 23 tok");
 		expect(report).not.toContain("promotable:");
 	});
 
 	it("/om:consolidate under a hole reports the honest nothing-promotable wording", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(8),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "pre-hole", 5)]),
-			observationsPendingEntry("pending-6", {
-				coversUpToId: "raw-6",
-				outcome: "failed",
-				primaryAttempts: 2,
-				fallbackAttempts: 3,
-			}),
-			recorded("om-7", "raw-7", [obs("2026-05-02T10:07:01", "post-hole a")]),
-		];
+		// No marker before the live hole at raw-6: the cutoff sits at unit raw-1 and NOTHING
+		// is promotable — the drain set is empty by derivation, not by threshold.
+		const branch = unitBranch(
+			8,
+			{
+				2: [obs("2026-05-02T10:00:01", "pre-hole", 5)],
+				7: [obs("2026-05-02T10:07:01", "post-hole a")],
+			},
+			[{ unit: 6, primary: 1, fallback: 0 }],
+			[1, 3, 4, 5, 8],
+		);
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;
-		runtime.config.poolTargetTokens = 2; // promotable (5 tok) sits above target...
+		runtime.config.poolTargetTokens = 2;
 
 		const notifications: Array<{ message: string }> = [];
 		const { pi, handlers } = makeCommandPi();
@@ -671,18 +702,21 @@ describe("consumer wiring — displays and /om:consolidate (T4 scope)", () => {
 		registerConsolidateCommand(pi, runtime);
 		await handlers.get("om:consolidate")!("", statusContext(branch, "/proj", notifications));
 
-		// ...but the drain set is EMPTY — the gate is the prefix threshold bypass, not the rule.
+		// ...but the drain set is EMPTY — the gate is the scan cutoff, not the threshold.
 		expect(spawnWorker).not.toHaveBeenCalled();
 		const message = notifications[0].message;
 		expect(message).toContain("nothing to consolidate");
 		expect(message).toContain("unresolved coverage hole");
 	});
 
-	it("/om:consolidate drains the promotable overflow when the prefix allows it", async () => {
-		const branch: TestEntry[] = [
-			...rawChain(4),
-			recorded("om-2", "raw-2", [obs("2026-05-02T10:00:01", "older", 30), obs("2026-05-02T10:00:02", "newer", 5)]),
-		];
+	it("/om:consolidate drains the promotable overflow when the scan allows it", async () => {
+		// The fillers sit BEFORE the target observations chronologically, so the drain's
+		// oldest-first sweep releases them alongside "older" and keeps the newest ("newer").
+		const branch = unitBranch(4, {
+			1: [obs("2026-05-02T09:59:51", "filler 1", 1)],
+			2: [obs("2026-05-02T10:00:01", "older", 30), obs("2026-05-02T10:00:02", "newer", 5)],
+			3: [obs("2026-05-02T09:59:53", "filler 3", 1)],
+		}, [], [4]);
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;

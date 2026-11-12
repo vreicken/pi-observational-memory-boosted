@@ -99,6 +99,41 @@ export type RenderableEntry = {
 	summary?: unknown;
 };
 
+/**
+ * The plain text of one source entry — the raw content without the timestamp label wrapper
+ * (used by the tiny-unit verbatim tier, which renders its own kind label). Mirrors the
+ * per-kind rendering of `serializeBranchEntries` exactly; thinking stays excluded (it is
+ * private deliberation, not observation content).
+ */
+export function sourceEntryPlainText(entry: RenderableEntry): string {
+	if (entry.type === "message" && entry.message) {
+		const msg = entry.message as Message;
+		if (msg.role === "assistant") {
+			return textAndPlaceholders(msg.content)
+				.split("\n")
+				.filter(Boolean)
+				.join(" ");
+		}
+		return textOnly(msg.content);
+	}
+	if (entry.type === "custom_message") return renderCustomMessageText(entry);
+	if (entry.type === "branch_summary" && typeof entry.summary === "string") return entry.summary;
+	return "";
+}
+
+function renderCustomMessageText(entry: RenderableEntry): string {
+	const text =
+		typeof entry.content === "string"
+			? entry.content
+			: Array.isArray(entry.content)
+				? (entry.content as Array<{ type?: string; text?: string }>)
+						.filter((b) => b?.type === "text" && typeof b.text === "string")
+						.map((b) => b.text as string)
+						.join(" ")
+				: "";
+	return text;
+}
+
 function renderCustomMessage(entry: RenderableEntry): string {
 	const time = formatTimestamp(entry.timestamp);
 	const text =

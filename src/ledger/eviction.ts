@@ -171,8 +171,15 @@ export type EvictionFlushInputs = {
 	 * fires on, or eviction's "compaction imminent" notion diverges from the actual trigger.
 	 */
 	compactLimit: number;
-	chunkTokens: number;
 };
+
+/**
+ * Compaction-imminence margin (task 6090069b AC 5): the legacy value was 2 × chunkTokens
+ * (2 × 10 000 default). chunkTokens no longer shapes anything behavioral under the canonical
+ * unit partition, so this is a FIXED-CONSTANT placeholder — future: derive the reservation
+ * from the flag scan (actual in-flight/unobserved unit sizes), never a config knob.
+ */
+const COMPACTION_IMMINENCE_MARGIN_TOKENS = 20_000;
 
 /**
  * Compaction-imminence guard: within this distance of the compaction threshold, compaction is
@@ -180,7 +187,7 @@ export type EvictionFlushInputs = {
  */
 export function isCompactionImminent(inputs: EvictionFlushInputs): boolean {
 	if (inputs.contextTokens == null) return false;
-	return inputs.contextTokens >= inputs.compactLimit - 2 * inputs.chunkTokens;
+	return inputs.contextTokens >= inputs.compactLimit - COMPACTION_IMMINENCE_MARGIN_TOKENS;
 }
 
 /**

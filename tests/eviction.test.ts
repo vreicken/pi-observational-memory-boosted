@@ -47,7 +47,6 @@ const BASE_INPUTS: EvictionFlushInputs = {
 	windowTokens: 100_000,
 	contextTokens: null,
 	compactLimit: 1000,
-	chunkTokens: 10_000,
 };
 
 /** A complete turn: user prompt → assistant tool call → its oversized result. */
@@ -177,8 +176,10 @@ describe("isEditableContextTarget", () => {
 });
 
 describe("isCompactionImminent", () => {
-	it("fires at-or-inside two chunks of the compaction threshold and stays silent below it", () => {
-		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, compactLimit: 100_000, chunkTokens: 10_000 };
+	it("fires at-or-inside the fixed 20k imminence margin of the compaction threshold and stays silent below it", () => {
+		// AC 5: the margin is a FIXED-CONSTANT placeholder (20 000) — chunkTokens no longer
+		// shapes anything behavioral under the canonical unit partition.
+		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, compactLimit: 100_000 };
 		expect(isCompactionImminent({ ...inputs, contextTokens: 79_999 })).toBe(false);
 		expect(isCompactionImminent({ ...inputs, contextTokens: 80_000 })).toBe(true);
 		expect(isCompactionImminent({ ...inputs, contextTokens: null })).toBe(false);

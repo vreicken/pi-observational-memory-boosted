@@ -50,7 +50,6 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		runtime.ensureConfig(ctx.cwd);
-		runtime.dispatchedCoversUpToId = undefined;
 		const branch = ctx.sessionManager.getBranch() as Entry[];
 		// Explicit ledger entry (from `/om on|off`) wins; no entry → the configured default.
 		runtime.enabled = readGateFromLedger(branch) ?? runtime.config.enabledByDefault;

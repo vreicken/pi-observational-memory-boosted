@@ -42,7 +42,7 @@ import { registerStatusCommand } from "../src/commands/status.js";
 import { evaluateConsolidatorTrigger } from "../src/hooks/consolidator-trigger.js";
 import { scanProviderCandidates, writeGlobalWorkerExtensions, readGlobalWorkerExtensions, readProjectWorkerExtensions, type ProviderCandidate } from "../src/providers/scan.js";
 import { Runtime } from "../src/runtime.js";
-import { assistantToolCallMessage, observation, observationsCliffEntry, observationsPendingEntry, observationsRecordedEntry, rawMessage, contextEditEntry, type TestEntry } from "./fixtures/session.js";
+import { assistantToolCallMessage, observation, observationsCliffEntry, observationsPendingEntry, observationsRecordedEntry, rawMessage, contextEditEntry, toolResultMessage, type TestEntry } from "./fixtures/session.js";
 
 type Notification = { message: string; level?: "info" | "warning" | "error" };
 type UIStub = {
@@ -491,7 +491,7 @@ describe("registerStatusCommand — coverage cliff lines (T3 AC2c)", () => {
 		const report = notifications[0].message;
 		expect(report).toContain("coverage cliff: covers raw-3 (from raw-2)");
 		expect(report).toContain("attempts exhausted");
-		expect(report).toContain("/om:backfill");
+		expect(report).toContain("/om:retry-obs");
 	});
 
 	it("drops the line once the declared region is observed (derived resolution — the record is never mutated)", async () => {
@@ -556,14 +556,18 @@ describe("registerStatusCommand — engagement floor display", () => {
 		// The context line shows the RESOLVED compact limit (min(150k, 75% × 128k) = 96k).
 		expect(report).toContain("context: ? / 96,000 tok");
 	});
-	it("shows the normal chunk countdown once engaged (floor 0 = today's line)", async () => {
+	it("shows the unit-based dispatch state once engaged (floor 0 — the legacy token countdown is dead)", async () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;
 		runtime.config.observeFromTokens = 0;
 		registerStatusCommand(pi, runtime);
-		const branch: TestEntry[] = [rawMessage("u1", "x".repeat(40000))];
+		// u1 is a lone-user opener; the trailing tool result settles the unit so it is dispatchable.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000)),
+			toolResultMessage("t1", "ok"),
+		];
 		const { ctx, notifications } = makeCtx({
 			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
 			getContextUsage: () => undefined,
@@ -572,7 +576,7 @@ describe("registerStatusCommand — engagement floor display", () => {
 		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
 
 		const report = notifications[0].message;
-		expect(report).toContain("next observer: 10,000 / 10,000 tok");
+		expect(report).toContain("next observer: unit-based dispatch — 1 dispatchable unit pending (fires at the next settled turn)");
 	});
 });
 

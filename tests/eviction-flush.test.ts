@@ -184,9 +184,10 @@ describe("registerEvictionFlush", () => {
 	});
 
 	it("returns no drafts while projected context is inside the compaction-imminence window", () => {
-		// Explicit chunkTokens so the guard boundary lands inside the test's numbers instead of
-		// being satisfied trivially by the default chunk size (which makes the threshold negative).
-		const { runtime, turn, ctx } = makeHarness({ branch: observedBranch(), compactAtContextTokens: 12_000, chunkTokens: 1_000, liveTokens: 10_000 });
+		// AC 5: the imminence margin is a FIXED 20 000 (the legacy 2 × chunkTokens coupling is
+		// gone), so the boundary lives at compactLimit − 20 000: 80 000 live against a 100 000
+		// limit is imminent, 79 999 is not.
+		const { runtime, turn, ctx } = makeHarness({ branch: observedBranch(), compactAtContextTokens: 100_000, liveTokens: 80_000 });
 		runtime.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
 		expect(turn[0](turnEvent(), ctx)).toBeUndefined();
 		expect(runtime.pendingEvictions).toHaveLength(0);
@@ -195,9 +196,8 @@ describe("registerEvictionFlush", () => {
 	it("still flushes just outside the imminence window (the guard is a boundary, not a blanket veto)", () => {
 		const { runtime, turn, ctx } = makeHarness({
 			branch: observedBranch(),
-			compactAtContextTokens: 12_000,
-			chunkTokens: 1_000,
-			liveTokens: 9_999,
+			compactAtContextTokens: 100_000,
+			liveTokens: 79_999,
 		});
 		runtime.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
 		const entries = turn[0](turnEvent(), ctx)?.entries ?? [];
@@ -211,7 +211,6 @@ it("feeds the RESOLVED compactLimit into the imminence guard (window-aware, not 
 	const { runtime, turn, ctx } = makeHarness({
 		branch: observedBranch(),
 		compactAtContextTokens: 200_000,
-		chunkTokens: 1_000,
 		liveTokens: 95_000,
 		sessionModelContextWindow: 128_000,
 	});
@@ -223,7 +222,6 @@ it("feeds the RESOLVED compactLimit into the imminence guard (window-aware, not 
 	const { runtime: rt2, turn: turn2, ctx: ctx2 } = makeHarness({
 		branch: observedBranch(),
 		compactAtContextTokens: 200_000,
-		chunkTokens: 1_000,
 		liveTokens: 95_000,
 	});
 	rt2.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
@@ -380,10 +378,10 @@ describe("observer commit selects eviction candidates from the exact committed s
 		runtime.configLoaded = true;
 		runtime.config.passive = false;
 		runtime.config.evictObservedEntries = opts.flagOn ?? true;
-		// Must exceed the branch's span tokens so exactly ONE observer dispatches: the tail
-		// filler that puts the span outside the verbatim-tail window is itself larger than the
-		// default chunk budget, and a 10k chunk clock would fire a second observer for it.
-		runtime.config.chunkTokens = 15_000;
+		// One dispatchable unit per event: the branch carries TWO settled units ([u1,a1,r1] and
+		// [u2,tail]) under the glue-all combinator, and these tests pin the commit→eviction
+		// coupling for exactly ONE committed slice.
+		runtime.config.observerConcurrency = 1;
 		// Floor off: these tests pin the ungated dispatch/eviction behavior; the floor has its own suite.
 		runtime.config.observeFromTokens = 0;
 

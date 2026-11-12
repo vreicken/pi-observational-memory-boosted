@@ -1,14 +1,24 @@
 import { type Config, DEFAULTS, loadConfig, resolveLimits, sessionContextWindow, type WindowSource } from "./config.js";
 import {
-	coveredPrefix,
 	poolTokens,
 	promotableObservations,
 	rawTokensAfterIndex,
+	scanUnitFlags,
 	sumSessionCost,
 	type Entry,
 } from "./ledger/index.js";
 import type { EvictionSpan } from "./ledger/eviction.js";
 import { StatusController } from "./ui/status-controller.js";
+
+/**
+ * Branch index of the last OBSERVED canonical unit's end (−1 when nothing is observed) —
+ * the anchor of the footer gauge's legacy unobserved-tail countdown.
+ */
+function lastObservedUnitEndIndex(flags: ReturnType<typeof scanUnitFlags>): number {
+	let lastIndex = -1;
+	for (const flag of flags) if (flag.observed) lastIndex = flag.unit.endIndex;
+	return lastIndex;
+}
 
 /**
  * In-process orchestrator state. Event-driven only — no daemon/timer beyond the status
@@ -29,18 +39,15 @@ export class Runtime {
 	memoryRoot = "";
 
 	/**
-	 * In-flight observer subprocesses, keyed by runId. `coversUpToId` is the source-entry id at
-	 * the END of the observer's chunk — it lets compaction decide whether the observer can affect
-	 * the rendered block (an observer whose chunk lands entirely in the verbatim tail is excluded
-	 * from the projection regardless, so compaction need not wait for it). The dispatch-side
-	 * fields (`startAnchorId`, `tier`) are the failure-bookkeeping state: on a non-abort failure
-	 * the in-memory dispatched marker rolls back to `startAnchorId` (the selection watermark, so
-	 * the hole is re-selected from the prefix tip on the next boundary) and the tier seen at
-	 * spawn is committed into the pending marker's counters.
+	 * In-flight observer subprocesses, keyed by runId. `unitId` is the observer unit's CANONICAL
+	 * end-entry id (the unit's coversUpToId): it lets compaction decide whether the observer can
+	 * affect the rendered block (an observer whose unit lands entirely in the verbatim tail is
+	 * excluded from the projection regardless, so compaction need not wait for it), feeds the
+	 * flag scan's in-flight overlay, and carries the tier seen at spawn.
 	 */
 	readonly observersInFlight = new Map<
 		string,
-		{ controller: AbortController; coversUpToId: string; startAnchorId?: string; tier?: "primary" | "fallback" }
+		{ controller: AbortController; unitId: string; tier?: "primary" | "fallback" }
 	>();
 
 	/** In-flight observer async tasks, so compaction can wait for settled memory state (design R5). */
@@ -55,13 +62,13 @@ export class Runtime {
 	consolidatorController: AbortController | undefined;
 
 	/**
-	 * coversUpToId of the most-recent chunk DISPATCHED (committed or still in flight). Combined
-	 * with the committed ledger watermark, this is the effective observation watermark: it keeps
-	 * parallel observers from re-selecting the same slice and lets zero-observation chunks (which
-	 * commit no ledger entry) still advance the clock. In-memory only — lost on resume (harmless;
-	 * worst case a chunk is re-observed).
+	 * Ids of the canonical units currently being observed in-flight — the flag scan's overlay
+	 * input (hunter skip, compaction-cut bound). Derived from observersInFlight; no separate
+	 * state to keep in sync.
 	 */
-	dispatchedCoversUpToId: string | undefined;
+	inFlightObserverUnitIds(): Set<string> {
+		return new Set([...this.observersInFlight.values()].map((observer) => observer.unitId));
+	}
 
 	/**
 	 * Mid-cycle eviction candidates (evictObservedEntries), selected from the EXACT committed
@@ -202,12 +209,17 @@ export class Runtime {
 			return;
 		}
 		this.status.setGauges({
-			// The "next observer" gauge reads from the COVERED PREFIX tip (T3, AC6) — not the
-			// hole-blind latest-coverage index: under an open hole the clock now counts only raw
-			// tokens past the prefix tip, so it reaches the chunk budget and fires dispatch even
-			// though committed markers exist beyond the hole. Byte-identical on hole-free chains
-			// (the prefix tip IS the latest committed marker there).
-			nextValue: rawTokensAfterIndex(branch, coveredPrefix(branch).tipIndex),
+			// LEGACY display placeholder (task 6090069b AC 5): the old "N tokens until the next
+			// observer" clock premise is dead under the unit-based trigger (dispatch fires at the
+			// next settled turn with unobserved units — no token countdown exists). The gauge keeps
+			// rendering for layout stability: the value counts raw tokens past the LAST OBSERVED
+			// canonical unit end (the unobserved tail's size), the max stays `chunkTokens` as a
+			// cosmetic constant. Partition and dispatch never read it.
+			// The pool gauge is the consolidator CLOCK (T4): it reflects the PROMOTABLE pool —
+			// the trigger's actual input — so a raw buffer ballooning behind an unobserved unit
+			// reads honestly as "not consolidating yet", not as a clock past its threshold.
+			// The full raw buffer is visible via /om:status's raw/promotable split.
+			nextValue: rawTokensAfterIndex(branch, lastObservedUnitEndIndex(scanUnitFlags(branch))),
 			nextMax: this.config.chunkTokens,
 			// The pool gauge is the consolidator CLOCK (T4): it reflects the PROMOTABLE pool —
 			// the trigger's actual input — so a raw buffer ballooning behind an unresolved hole

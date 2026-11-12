@@ -3,11 +3,12 @@ import {
 	confirmedEvictionSpans,
 	evictionRecordStats,
 	foldLedger,
+	inFlightUnitIdsOf,
 	omissionTargetIds,
 	poolTokens,
 	promotableObservations,
 	rawTokensAfterIndex,
-	rawTokensSinceObservationCoverage,
+	scanUnitFlags,
 	sumSessionCost,
 	unresolvedCliffs,
 	type Entry,
@@ -30,7 +31,6 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			runtime.ensureConfig(ctx.cwd);
 			const branch = ctx.sessionManager.getBranch() as Entry[];
 			const folded = foldLedger(branch);
-			const sinceObservation = rawTokensSinceObservationCoverage(branch);
 			// Window-aware limits, resolved against the CURRENT session model — the same chain the
 			// observer trigger, footer gauges and compaction hook use, so the status display can
 			// never disagree with what the clocks actually do.
@@ -65,10 +65,15 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			// dispatch pi dropped wholesale (failed validation) is de-credited rather than reported.
 			const confirmed = confirmedEvictionSpans(runtime.evictionRecords, omissionTargetIds(branch));
 			const evictions = evictionRecordStats(confirmed);
-			// Unresolved coverage cliffs, derived from branch state (never mutated — a backfill
-			// success flips this line automatically when its recorded marker supersedes the cliff).
+			// Unresolved coverage cliffs, derived from branch state (never mutated — a re-observed
+			// region flips this line automatically when its recorded marker supersedes the cliff).
+			// Grandfathered cursor-era sessions only — new sessions never declare cliffs.
 			const cliffs = unresolvedCliffs(branch);
-
+			// Unit-based dispatch state (task 6090069b): the hunter fires at the next boundary with
+			// settled unobserved units — no token countdown exists, so the clock line is a state
+			// summary, not a "N / chunkTokens tok" prediction.
+			const flags = scanUnitFlags(branch, inFlightUnitIdsOf(runtime.observersInFlight.values()));
+			const dispatchable = flags.filter((flag) => !flag.observed && !flag.inFlight && flag.unit.settled && flag.tier !== "terminal").length;
 
 			const lines = [
 				`om status`,
@@ -76,12 +81,12 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`  active observations: ${folded.activeObservations.length}`,
 				`  next observer: ${disengaged
 					? `clock disengaged — engages at ${observeFloor.toLocaleString()} tok (${(observeFloor - rawTotal).toLocaleString()} to go)`
-					: `${sinceObservation.toLocaleString()} / ${runtime.config.chunkTokens.toLocaleString()} tok`}`,
+					: `unit-based dispatch — ${dispatchable} dispatchable unit${dispatchable === 1 ? "" : "s"} pending (fires at the next settled turn)`}`,
 				...(cliffs.length === 0
 					? []
 					: cliffs.map(
 						(cliff) =>
-							`  coverage cliff: covers ${cliff.coversUpToId} (from ${cliff.fromId ?? "start"}) — no observations; attempts exhausted; backfill available via /om:backfill`,
+							`  coverage cliff: covers ${cliff.coversUpToId} (from ${cliff.fromId ?? "start"}) — no observations; attempts exhausted; retry available via /om:retry-obs`,
 					)),
 				...poolLines,
 				`  evictions: ${evictions.count.toLocaleString()} entr${evictions.count === 1 ? "y" : "ies"} omitted (~${evictions.tokens.toLocaleString()} tok projected-context freed)`,

@@ -23,6 +23,7 @@ import {
 	observationToLine,
 	poolTokens,
 	promotableObservations,
+	scanUnitFlags,
 	selectPromotionOverflow,
 	sortObservations,
 	unresolvedCliffs,
@@ -72,25 +73,48 @@ export type ConsolidatorBatchNote = {
 };
 
 /**
- * Cliff fee notes for one promotion batch (T4, research draft item 6 — task 2a95360e).
+ * Coverage-discontinuity fee notes for one promotion batch (T4, task 2a95360e; re-based from
+ * unresolvedCliffs onto the canonical unit scan — task 6090069b AC 7, so NEW sessions keep
+ * the anti-cross-window-narration guarantee now that cliffs are never declared).
  *
- * A batch carries the note for an unresolved cliff exactly when at least one promoted
- * observation post-dates the window's end (`timestamp > toTs`): those observations ride
- * across the declared gap, so the durable files they feed would otherwise narrate over a
- * severed derivation chain without knowing it. A batch that sits entirely BEFORE the window
- * carries no note — it cannot narrate across a discontinuity it never reaches; the batch that
- * eventually sits on the other side carries its own. A batch sitting entirely AFTER the window
- * still gets the note, anchored at the head of the batch (span-edge attachment).
+ * Sources, in order: (a) the scan's EXHAUSTED canonical units — attempt caps hit, no recorded
+ * marker — whose end post-dates the batch's first observation, and (b) grandfathered
+ * unresolved cliff declarations (cursor-era sessions, read-only). A batch carries the note
+ * exactly when at least one promoted observation post-dates the window's end (`timestamp >
+ * toTs`): those observations ride across the unobserved window, so the durable files they
+ * feed would otherwise narrate over a severed derivation chain without knowing it. A batch
+ * that sits entirely BEFORE the window carries no note — it cannot narrate across a
+ * discontinuity it never reaches; the batch that eventually sits on the other side carries
+ * its own. A batch sitting entirely AFTER the window still gets the note, anchored at the
+ * head of the batch (span-edge attachment).
  *
  * Timestamps compare lexicographically — both sides share the session clock shape
- * ("YYYY-MM-DDTHH:MM:SS[.NN]"), and unresolved-cliff windows are always anchored on a
- * real source entry. Superseded (backfilled) cliffs never appear here: unresolvedCliffs
- * derives them out, so an observed region produces no note.
+ * ("YYYY-MM-DDTHH:MM:SS[.NN]"). Superseded (re-observed) windows never appear here: the
+ * scan's observed flag and unresolvedCliffs' recordedCovers supersession both derive them
+ * out, so an observed region produces no note.
  */
 export function consolidatedBatchCoverageNotes(branch: Entry[], promote: Observation[]): ConsolidatorBatchNote[] {
 	if (promote.length === 0) return [];
 	const sorted = sortObservations(promote);
 	const notes: ConsolidatorBatchNote[] = [];
+
+	// New sessions: exhausted units (the same flag scan the compaction gap notices use).
+	for (const flag of scanUnitFlags(branch)) {
+		if (!flag.exhausted) continue;
+		const fromEntry = branch[flag.unit.startIndex];
+		const toEntry = branch[flag.unit.endIndex];
+		const toTs = toEntry?.timestamp;
+		if (typeof toTs !== "string") continue; // fail-closed: no resolvable window end, no note
+		const fromTs = fromEntry?.timestamp ?? "the start";
+		const anchorIdx = sorted.findIndex((observation) => observation.timestamp > toTs);
+		if (anchorIdx === -1) continue; // batch sits entirely before the window
+		notes.push({
+			anchor: anchorIdx === 0 ? undefined : sorted[anchorIdx].timestamp,
+			line: `no observations exist for this window between ${fromTs} and ${toTs}; observation attempts were exhausted`,
+		});
+	}
+
+	// Grandfathered cursor-era sessions: unresolved cliff declarations (read-only).
 	for (const cliff of unresolvedCliffs(branch)) {
 		// Same span-entry derivation as T3's compaction notice (coverageGapNoticeLines): raw
 		// entries survive every cut, so fromId/coversUpToId stay resolvable here.

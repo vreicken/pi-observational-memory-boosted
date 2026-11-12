@@ -11,9 +11,7 @@ import {
 	latestCoverageMarkerId,
 	rawTokensAfterIndex,
 	rawTokensSinceDropCoverage,
-	rawTokensSinceLastCompaction,
 	rawTokensSinceObservationCoverage,
-	selectSourceSlice,
 } from "../src/ledger/index.js";
 import {
 	branchSummary,
@@ -21,10 +19,7 @@ import {
 	observation,
 	observationsDroppedEntry,
 	observationsRecordedEntry,
-	assistantToolCallMessage,
-	rawMessage,
 	textCustomMessage,
-	toolResultMessage,
 } from "./fixtures/session.js";
 
 describe("lastSourceEntryId", () => {
@@ -106,141 +101,5 @@ describe("ledger progress helpers", () => {
 		expect(earlierCoverageMarkerId(entries, "raw-1", undefined)).toBe("raw-1");
 		expect(earlierCoverageMarkerId(entries, "missing", "raw-2")).toBe("raw-2");
 		expect(earlierCoverageMarkerId(entries, "missing-a", "missing-b")).toBeUndefined();
-	});
-
-	it("counts raw tokens since the latest compaction", () => {
-		const entries = [
-			textCustomMessage("raw-1", "aaaa"),
-			compactionEntry("cmp-1", { firstKeptEntryId: "raw-1" }),
-			textCustomMessage("raw-2", "bbbbbbbb"),
-		];
-		expect(rawTokensSinceLastCompaction(entries)).toBe(3); // raw-1 + raw-2 from kept tail
-	});
-});
-
-describe("selectSourceSlice", () => {
-	it("selects source entries after the watermark, bounded by chunkTokens", () => {
-		const entries = [
-			textCustomMessage("raw-1", "a".repeat(40)), // 10 tokens
-			observationsRecordedEntry("om-1", { observations: [observation("t1")], coversUpToId: "raw-1" }),
-			textCustomMessage("raw-2", "b".repeat(40)), // 10 tokens
-			textCustomMessage("raw-3", "c".repeat(40)), // 10 tokens
-			textCustomMessage("raw-4", "d".repeat(40)), // 10 tokens
-		];
-
-		const slice = selectSourceSlice(entries, "raw-1", 25);
-		expect(slice.entries.map((e) => e.id)).toEqual(["raw-2", "raw-3"]);
-		expect(slice.coversUpToId).toBe("raw-3");
-		expect(slice.tokens).toBe(20);
-	});
-
-	it("always includes at least one source entry even if oversized", () => {
-		const entries = [textCustomMessage("raw-1", "x".repeat(400))]; // 100 tokens
-		const slice = selectSourceSlice(entries, undefined, 10);
-		expect(slice.entries.map((e) => e.id)).toEqual(["raw-1"]);
-		expect(slice.coversUpToId).toBe("raw-1");
-	});
-
-	it("never ends a chunk between a tool call and its result, even past the token budget", () => {
-		const entries = [
-			rawMessage("raw-1", "a".repeat(40)), // 10 tokens (the watermark)
-			assistantToolCallMessage("asst-1", { arguments: { cmd: "x".repeat(40) } }), // ~10+ tokens, tool call
-			toolResultMessage("tr-1", "b".repeat(40)), // 10 tokens, must stay with asst-1
-			rawMessage("raw-2", "c".repeat(40)), // 10 tokens — the valid next-chunk start
-		];
-
-		// Budget is exceeded right at the tool result, but it is not a valid cut point, so the
-		// slice extends to include it and only breaks at the following user message.
-		const slice = selectSourceSlice(entries, "raw-1", 15);
-		expect(slice.entries.map((e) => e.id)).toEqual(["asst-1", "tr-1"]);
-		expect(slice.coversUpToId).toBe("tr-1");
-	});
-
-	it("breaks before an assistant tool call so the call and result move to the next chunk together", () => {
-		const entries = [
-			rawMessage("raw-1", "a".repeat(40)), // 10 tokens
-			assistantToolCallMessage("asst-1", { arguments: { cmd: "x".repeat(40) } }), // tool call
-			toolResultMessage("tr-1", "b".repeat(40)), // result
-		];
-
-		// raw-1 fills the budget; the next entry is the assistant tool call (a valid cut point),
-		// so the chunk ends at raw-1 and the call+result start the following chunk.
-		const slice = selectSourceSlice(entries, undefined, 10);
-		expect(slice.entries.map((e) => e.id)).toEqual(["raw-1"]);
-		expect(slice.coversUpToId).toBe("raw-1");
-	});
-
-	it("returns an empty slice when nothing new follows the watermark", () => {
-		const entries = [
-			textCustomMessage("raw-1", "aaaa"),
-			observationsRecordedEntry("om-1", { observations: [observation("t1")], coversUpToId: "raw-1" }),
-		];
-		const slice = selectSourceSlice(entries, "raw-1", 5000);
-		expect(slice.entries).toEqual([]);
-		expect(slice.coversUpToId).toBeUndefined();
-	});
-
-	it("is byte-identical to the un-anchored shape when no anchor is passed (fresh-region dispatch)", () => {
-		const entries = [
-			textCustomMessage("raw-1", "a".repeat(40)),
-			textCustomMessage("raw-2", "b".repeat(40)),
-			textCustomMessage("raw-3", "c".repeat(40)),
-			textCustomMessage("raw-4", "d".repeat(40)),
-		];
-		expect(selectSourceSlice(entries, "raw-1", 25)).toEqual(selectSourceSlice(entries, "raw-1", 25, undefined));
-	});
-
-	it("truncates exactly at the end anchor even when the budget would extend further", () => {
-		const entries = [
-			textCustomMessage("raw-1", "a".repeat(40)),
-			textCustomMessage("raw-2", "b".repeat(40)),
-			textCustomMessage("raw-3", "c".repeat(40)),
-			textCustomMessage("raw-4", "d".repeat(40)),
-			textCustomMessage("raw-5", "e".repeat(40)),
-		];
-		// Anchor at raw-3: the slice stops there — the failed region is re-observed in ONE
-		// spawn, so the retry's committed marker covers exactly the failed boundary (C == P).
-		const slice = selectSourceSlice(entries, "raw-1", 15, "raw-3");
-		expect(slice.entries.map((e) => e.id)).toEqual(["raw-2", "raw-3"]);
-		expect(slice.coversUpToId).toBe("raw-3");
-	});
-
-	it("does not cut inside the anchor range — the budget and the cut-point rule yield to the anchor", () => {
-		const entries = [
-			textCustomMessage("raw-1", "a".repeat(40)),
-			assistantToolCallMessage("asst-2", { arguments: { cmd: "y".repeat(40) } }),
-			toolResultMessage("tr-2", "b".repeat(40)),
-			textCustomMessage("raw-2", "c".repeat(40)),
-		];
-		// Intermediate boundaries inside the anchor range are skipped over (tool call + result
-		// stay together with everything else up to the anchor); without the anchor the budget
-		// would cut before asst-2.
-		const anchored = selectSourceSlice(entries, "raw-1", 10, "tr-2");
-		expect(anchored.entries.map((e) => e.id)).toEqual(["asst-2", "tr-2"]);
-		expect(anchored.coversUpToId).toBe("tr-2");
-	});
-
-	it("ignores an anchor that does not resolve or sits at/before the start (stale/foreign)", () => {
-		const entries = [
-			textCustomMessage("raw-1", "a".repeat(40)),
-			textCustomMessage("raw-2", "b".repeat(40)),
-			textCustomMessage("raw-3", "c".repeat(40)),
-		];
-		expect(selectSourceSlice(entries, "raw-1", 15, "ghost")).toEqual(selectSourceSlice(entries, "raw-1", 15));
-		expect(selectSourceSlice(entries, "raw-2", 15, "raw-2")).toEqual(selectSourceSlice(entries, "raw-2", 15));
-		expect(selectSourceSlice(entries, "raw-2", 15, "raw-1")).toEqual(selectSourceSlice(entries, "raw-2", 15));
-	});
-
-	it("includes the whole anchor range past the budget when the failed region was tail-limited", () => {
-		const big = "z".repeat(400); // ~100 tokens — over any reasonable budget
-		const entries = [
-			textCustomMessage("raw-1", big),
-			textCustomMessage("raw-2", big),
-		];
-		// The failed slice ran to the tail with no budget cut; the anchored retry covers it whole,
-		// regardless of the token budget (one spawn keeps the one-attempt accounting honest).
-		const slice = selectSourceSlice(entries, undefined, 10, "raw-2");
-		expect(slice.entries.map((e) => e.id)).toEqual(["raw-1", "raw-2"]);
-		expect(slice.coversUpToId).toBe("raw-2");
 	});
 });

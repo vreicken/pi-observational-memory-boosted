@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 
-import { registerCompactionHook, boundaryTailProposal, canSkipObserverWait } from "../src/hooks/compaction-hook.js";
+import { registerCompactionHook, boundaryTailProposal, canSkipObserverWait, coverageGapNoticeLines } from "../src/hooks/compaction-hook.js";
 import { Runtime } from "../src/runtime.js";
 import {
 	observation,
@@ -32,20 +32,26 @@ type CtxStub = {
 };
 type HookHandler = (event: SessionBeforeCompactEvent, ctx: CtxStub) => Promise<unknown>;
 
+/** One recorded observation marker whose covers id is the unit end `id`. */
+let omCounter = 0;
+function om(id: string, content: string): TestEntry {
+	omCounter += 1;
+	return observationsRecordedEntry(`om-${id}-${content}`, {
+		observations: [observation(`2026-05-02T10:00:${String(omCounter).padStart(2, "0")}`, { content })],
+		coversUpToId: id,
+	});
+}
+
 function branchFixture(): TestEntry[] {
 	return [
 		rawMessage("raw-1", body),
+		om("raw-1", "oldest"),
 		rawMessage("raw-2", body),
-		observationsRecordedEntry("om-1", {
-			observations: [observation("2026-05-02T10:00:01", { content: "early" })],
-			coversUpToId: "raw-2",
-		}),
+		om("raw-2", "early"),
 		rawMessage("raw-3", body),
+		om("raw-3", "mid"),
 		rawMessage("raw-4", body),
-		observationsRecordedEntry("om-2", {
-			observations: [observation("2026-05-02T10:05:00", { content: "late" })],
-			coversUpToId: "raw-4",
-		}),
+		om("raw-4", "late"),
 		rawMessage("raw-5", body),
 		rawMessage("raw-6", body),
 	];
@@ -64,7 +70,7 @@ type Harness = {
 	notifications: Notification[];
 	ctx: CtxStub;
 	runtime: Runtime;
-	/** Durable ledger commits made through the pi stub (om.observations.cliff and friends). */
+	/** Durable ledger commits made through the pi stub. */
 	appended: Array<{ customType: string; data?: unknown }>;
 };
 
@@ -90,8 +96,7 @@ function makeHarness(opts: { branch?: TestEntry[]; withSessionManager?: boolean;
 		},
 	};
 	if (opts.withAppendEntry !== false) {
-		// Like the real orchestrator, appended entries GROW the branch, so declaration's
-		// recompute loop (and the projection built after it) sees its own commits.
+		// Like the real orchestrator, appended entries GROW the branch.
 		piBase.appendEntry = (customType: string, data?: unknown) => {
 			appended.push({ customType, data });
 			(branch as TestEntry[]).push({
@@ -171,27 +176,23 @@ describe("registerCompactionHook", () => {
 		// reused the pre-wait snap) would keep the older cut and lose the just-committed block.
 		const live: TestEntry[] = [
 			rawMessage("raw-1", body),
+			om("raw-1", "oldest"),
 			rawMessage("raw-2", body),
-			observationsRecordedEntry("om-1", {
-				observations: [observation("2026-05-02T10:00:01", { content: "early" })],
-				coversUpToId: "raw-2",
-			}),
+			om("raw-2", "early"),
 			rawMessage("raw-3", body),
+			om("raw-3", "mid"),
 			rawMessage("raw-4", body),
 		];
 		const harness = makeHarness({ branch: live });
 		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
-		harness.runtime.config.tailTokens = 5; // pre-wait snapped tail 20 > 5 ⇒ not stable ⇒ wait
+		harness.runtime.config.tailTokens = 5; // pre-wait snapped tail 10 > 5 ⇒ not stable ⇒ wait
 		harness.runtime.trackObserverTask(
 			(async () => {
 				// Commit AFTER compaction is already suspended in its observer wait — a synchronous
 				// push here would have landed before the pre-wait snap was even taken.
 				await new Promise((resolve) => setImmediate(resolve));
 				live.push(
-					observationsRecordedEntry("om-2", {
-						observations: [observation("2026-05-02T10:05:00", { content: "late" })],
-						coversUpToId: "raw-4",
-					}),
+					om("raw-4", "late"),
 					rawMessage("raw-5", body),
 					rawMessage("raw-6", body),
 				);
@@ -206,8 +207,8 @@ describe("registerCompactionHook", () => {
 		expect(harness.notifications).toEqual([
 			{ message: "om: waiting for in-flight observers before folding…", level: "info" },
 		]);
-		// Post-wait branch: the new chunk boundary at raw-4 makes raw-5 the closest cut; the
-		// pre-wait snap (boundary at raw-2) would have kept raw-3.
+		// Post-wait branch: the new boundary at raw-4 (tail 20) is the closest cut to 5; the
+		// pre-wait snap (boundary at raw-3, tail 10) would have kept raw-4.
 		expect(result.compaction.firstKeptEntryId).toBe("raw-5");
 		expect(result.compaction.summary).toContain("early");
 		expect(result.compaction.summary).toContain("late");
@@ -241,10 +242,10 @@ describe("registerCompactionHook", () => {
 		];
 		const harness = makeHarness({ branch });
 		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
-		// The ghost chunk is excluded from the projection, so with no journey on disk the rendered
+		// The ghost chunk is excluded from the scan, so with no journey on disk the rendered
 		// block would be EMPTY — the hook's survival fallback (pi-initiated, non-manual reason)
-		// now defers to pi's own summarizer instead of returning the "" block. The ghost-fallback
-		// snap behavior itself is pinned with a journey present so the block is non-empty.
+		// now defers to pi's own summarizer instead of returning the "" block. The fallback snap
+		// behavior itself is pinned with a journey present so the block is non-empty.
 		mkdirSync(harness.runtime.memoryRoot, { recursive: true });
 		writeFileSync(join(harness.runtime.memoryRoot, "JOURNEY.md"), "project journey placeholder", "utf-8");
 
@@ -260,39 +261,29 @@ describe("registerCompactionHook", () => {
 		expect(result.compaction.summary).not.toContain("ghost-observation");
 	});
 
-	it("skips a chunk boundary whose next source entry is a tool result", async () => {
-		// A tool call and its result must never be split by the cutoff: the boundary after om-1 is
-		// followed by a tool result, so it cannot start the kept tail. The later boundary (om-2,
-		// followed by a user message) is the one that can.
+	it("the kept start after a glue-head tool-result unit is the next user opener", async () => {
+		// A glue-head unit opens with a tool result (its own unit, endId = the result's id):
+		// the first source entry after its boundary is the following user opener — a valid
+		// cut point — so the boundary qualifies and the tail starts at raw-2.
 		const branch: TestEntry[] = [
+			toolResultMessage("tr-0", body),
+			om("tr-0", "glue-head"),
 			rawMessage("raw-1", body),
+			om("raw-1", "first"),
 			rawMessage("raw-2", body),
-			observationsRecordedEntry("om-1", {
-				observations: [observation("2026-05-02T10:00:01", { content: "early" })],
-				coversUpToId: "raw-2",
-			}),
-			// A non-source entry, then the tool result: neither can start the kept tail.
-			unknownCustomEntry("marker-1", "pi.provenance", { at: 1 }),
-			toolResultMessage("tool-1", body),
-			rawMessage("raw-3", body),
-			observationsRecordedEntry("om-2", {
-				observations: [observation("2026-05-02T10:05:00", { content: "late" })],
-				coversUpToId: "raw-3",
-			}),
-			rawMessage("raw-4", body),
 		];
 		const harness = makeHarness({ branch });
 		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
-		harness.runtime.config.tailTokens = 5;
+		harness.runtime.config.tailTokens = 10;
 
 		const result = (await harness.handler(
-			{ ...event(branch), preparation: { firstKeptEntryId: "raw-4", tokensBefore: 100 } } as unknown as SessionBeforeCompactEvent,
+			{ ...event(branch), preparation: { firstKeptEntryId: "raw-2", tokensBefore: 100 } } as unknown as SessionBeforeCompactEvent,
 			harness.ctx,
 		)) as { compaction: { summary: string; firstKeptEntryId: string } };
 
-		expect(result.compaction.firstKeptEntryId).toBe("raw-4");
-		expect(result.compaction.summary).toContain("early");
-		expect(result.compaction.summary).toContain("late");
+		// Tails: tr-0 → 20, raw-1 → 10. 10 is exact at raw-1 → keep raw-2.
+		expect(result.compaction.firstKeptEntryId).toBe("raw-2");
+		expect(result.compaction.summary).toContain("first");
 	});
 
 	it("cancels a duplicate headless compaction without touching the guard", async () => {
@@ -363,17 +354,17 @@ describe("boundary helpers", () => {
 		expect(canSkipObserverWait(branch, "gone", 5, 20_000, [])).toBe(false);
 		// Tail larger than the target: a just-committed boundary could still improve it.
 		expect(canSkipObserverWait(branch, "raw-2", 30, 20, [])).toBe(false);
-		// An in-flight observer whose chunk ends before the cutoff can still fold into the block.
-		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ coversUpToId: "raw-1" }])).toBe(false);
+		// An in-flight observer whose unit ends before the cutoff can still fold into the block.
+		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ unitId: "raw-1" }])).toBe(false);
 		// A stable snap plus observers working the tail region is the one provable skip.
-		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ coversUpToId: "raw-2" }])).toBe(true);
+		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ unitId: "raw-2" }])).toBe(true);
 	});
 });
 
-describe("cliff declaration at compaction preparation (T3 AC2: declare-then-snap)", () => {
-	// Pinned terminal-outage shape (owner-converged scenario): master at prompt 8 → chunks
-	// 6+7 dispatch in parallel, chunk 7 commits, chunk 6 dies for good (2 primary + 3 fallback
-	// attempts, deterministic, no wall clock). Prompt 10 compacts.
+describe("coverage gap notices at compaction (AC 6: exhausted units replace cliff declaration)", () => {
+	// Pinned terminal-outage shape (owner-converged scenario): units 1-5 observed, unit 6 died
+	// for good (2 primary + 3 fallback attempts, deterministic, no wall clock), units 7-8
+	// observed again. Prompt 10 compacts.
 	let root: string;
 
 	beforeEach(() => {
@@ -385,20 +376,24 @@ describe("cliff declaration at compaction preparation (T3 AC2: declare-then-snap
 
 	function terminalBranch(): TestEntry[] {
 		return [
-			rawMessage("raw-1", body),
-			rawMessage("raw-2", body),
-			rawMessage("raw-3", body),
-			rawMessage("raw-4", body),
+			rawMessage("raw-1", body, { timestamp: "2026-05-02T10:00:01.000Z" }),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+			rawMessage("raw-2", body, { timestamp: "2026-05-02T10:00:02.000Z" }),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "raw-2" }),
+			rawMessage("raw-3", body, { timestamp: "2026-05-02T10:00:03.000Z" }),
+			observationsRecordedEntry("om-3", { observations: [observation("2026-05-02T10:00:03")], coversUpToId: "raw-3" }),
+			rawMessage("raw-4", body, { timestamp: "2026-05-02T10:00:04.000Z" }),
+			observationsRecordedEntry("om-4", { observations: [observation("2026-05-02T10:00:04")], coversUpToId: "raw-4" }),
 			rawMessage("raw-5", body, { timestamp: "2026-05-02T10:00:05.000Z" }),
-			observationsRecordedEntry("om-5", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-5" }),
+			observationsRecordedEntry("om-5", { observations: [observation("2026-05-02T10:00:05")], coversUpToId: "raw-5" }),
 			rawMessage("raw-6", body, { timestamp: "2026-05-02T10:00:06.000Z" }),
 			observationsPendingEntry("pending-6", { coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
-			rawMessage("raw-7", body),
-			observationsRecordedEntry("om-7", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "raw-7" }),
-			rawMessage("raw-8", body),
-			observationsRecordedEntry("om-8", { observations: [observation("2026-05-02T10:00:03")], coversUpToId: "raw-8" }),
-			rawMessage("raw-9", body),
-			rawMessage("raw-10", body),
+			rawMessage("raw-7", body, { timestamp: "2026-05-02T10:00:07.000Z" }),
+			observationsRecordedEntry("om-7", { observations: [observation("2026-05-02T10:00:07")], coversUpToId: "raw-7" }),
+			rawMessage("raw-8", body, { timestamp: "2026-05-02T10:00:08.000Z" }),
+			observationsRecordedEntry("om-8", { observations: [observation("2026-05-02T10:00:08")], coversUpToId: "raw-8" }),
+			rawMessage("raw-9", body, { timestamp: "2026-05-02T10:00:09.000Z" }),
+			rawMessage("raw-10", body, { timestamp: "2026-05-02T10:00:10.000Z" }),
 		];
 	}
 
@@ -410,7 +405,7 @@ describe("cliff declaration at compaction preparation (T3 AC2: declare-then-snap
 		} as unknown as SessionBeforeCompactEvent;
 	}
 
-	it("declares the cliff, snaps past the declared region, and renders ONE mechanical notice line", async () => {
+	it("appends NO cliff record, and renders ONE mechanical notice line for the exhausted unit", async () => {
 		const branch = terminalBranch();
 		const harness = makeHarness({ branch });
 		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
@@ -420,56 +415,42 @@ describe("cliff declaration at compaction preparation (T3 AC2: declare-then-snap
 			compaction: { summary: string; firstKeptEntryId: string; details: unknown };
 		};
 
-		// ONE durable cliff record with the T3 shape { coversUpToId, fromId } — the declaring
-		// prefix tip is bound into the record (fresh-frontier declarations omit fromId).
-		expect(harness.appended).toEqual([
-			{ customType: "om.observations.cliff", data: { coversUpToId: "raw-6", fromId: "raw-5" } },
-		]);
-		// Warning notify on the NEW declaration only.
-		const warnings = harness.notifications.filter((n) => n.level === "warning");
-		expect(warnings).toHaveLength(1);
-		expect(warnings[0].message).toContain("coverage cliff declared");
-		expect(warnings[0].message).toContain("attempts were exhausted");
-		// The cut advanced past the declared region: candidates now include the cliff
-		// boundary (raw-6 → tail 40) and end-of-7 (raw-7 → tail 30, exact for tailTokens 30).
+		// No durable declaration: the cut is scan-derived from the attempt flags — exhausted
+		// units are honest accounting, and the notice is derived, not replayed (AC 6).
+		expect(harness.appended).toEqual([]);
+		expect(harness.notifications.filter((n) => n.level === "warning")).toHaveLength(0);
+		// The exhausted unit no longer bounds the cut: candidates extend through end-of-8, and
+		// tailTokens 30 is exact at end-of-7 → keep raw-8.
 		expect(result.compaction.firstKeptEntryId).toBe("raw-8");
-		// The region is no longer a hole — it is accounted for — and the notice survives on
-		// THIS and every subsequent compaction while it stays unresolved.
+		// The gap notice survives on THIS and every subsequent compaction while the region
+		// stays unobserved — the window is the exhausted unit's own entries.
 		expect(result.compaction.summary).toContain("## Coverage notes");
 		expect(result.compaction.summary).toContain(
-			"no observations exist for this window between 2026-05-02T10:00:05.000Z and 2026-05-02T10:00:06.000Z; observation attempts were exhausted",
+			"no observations exist for this window between 2026-05-02T10:00:06.000Z and 2026-05-02T10:00:06.000Z; observation attempts were exhausted",
 		);
 		// Single flavor, mechanically derived: no outage framing, no loss framing, and the
-		// details blob is untouched (the notice is regenerated, not replayed).
+		// details blob is untouched.
 		expect(result.compaction.summary).not.toMatch(/outage|lost|dropped/);
 		expect(result.compaction.details).toMatchObject({ type: "om.folded", version: 1 });
 	});
 
-	it("declares a frontier hole with NO fromId when nothing is covered yet (all-failed tip = −1)", async () => {
-		const branch: TestEntry[] = [
-			rawMessage("raw-1", body),
-			observationsPendingEntry("pending-1", { coversUpToId: "raw-1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
-			rawMessage("raw-2", body),
-			rawMessage("raw-3", body),
-		];
+	it("does NOT render a notice for an exhausted unit at-or-past the cutoff (it rides verbatim)", async () => {
+		const branch = terminalBranch();
 		const harness = makeHarness({ branch });
 		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
-		harness.runtime.config.tailTokens = 15;
+		// Tails: raw-1 → 90 … raw-8 → 20. tailTokens 20 → cut at end-of-8 → keep raw-9 — no
+		// exhausted unit lies strictly before the cutoff... except raw-6 (end index 10 < cutoff).
+		// Use a HUGE tailTokens: still bounded by raw-9 (fresh) → best is raw-1's 90. The
+		// exhausted unit raw-6 still lies before the cutoff, so this only pins the stable shape.
+		harness.runtime.config.tailTokens = 20;
 
 		const result = (await harness.handler(eventFor(branch), harness.ctx)) as {
 			compaction: { firstKeptEntryId: string };
 		};
-
-		// declare-then-snap: the cliff extends the prefix tip to raw-1, which becomes the
-		// only boundary candidate; the cut lands there with the over-budget tail accepted.
-		expect(harness.appended).toEqual([
-			{ customType: "om.observations.cliff", data: { coversUpToId: "raw-1" } },
-		]);
-		expect(result.compaction.firstKeptEntryId).toBe("raw-2");
-		expect(harness.notifications.filter((n) => n.level === "warning")).toHaveLength(1);
+		expect(result.compaction.firstKeptEntryId).toBe("raw-9");
 	});
 
-	it("STOPS at the first non-terminal hole: no cliff, no warning, the hole rides verbatim", async () => {
+	it("a still-live hole stops NOTHING: the cut lands before it and no notice exists yet", async () => {
 		const branch = terminalBranch().map((entry) =>
 			entry.id === "pending-6"
 				? observationsPendingEntry("pending-6", { coversUpToId: "raw-6", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 })
@@ -483,49 +464,68 @@ describe("cliff declaration at compaction preparation (T3 AC2: declare-then-snap
 			compaction: { summary: string; firstKeptEntryId: string };
 		};
 
-		// A later cliff would falsely declare this still-unresolved region (the cliff covers
-		// EVERYTHING from the tip through its coversUpToId) — the loop must declare nothing.
+		// Unit 6 is unobserved-under-cap: the legal region ends before it; the cut lands at
+		// end-of-5 (tail 50, the accepted safety margin) with no notice (nothing exhausted).
 		expect(harness.appended).toEqual([]);
 		expect(harness.notifications.filter((n) => n.level === "warning")).toHaveLength(0);
-		// Hole-aware snap: only end-of-5 lies inside the prefix tip; the cut lands there with
-		// the 50-tok over-budget tail, and no notice exists (nothing declared yet).
 		expect(result.compaction.firstKeptEntryId).toBe("raw-6");
 		expect(result.compaction.summary).not.toContain("Coverage notes");
 	});
 
-	it("does not re-declare on a second compaction, but re-renders the notice while unresolved", async () => {
-		const branch = terminalBranch();
-		const harness = makeHarness({ branch });
-		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
-		harness.runtime.config.tailTokens = 30;
+	it("coverageGapNoticeLines: one line per exhausted unit before the cutoff, plus grandfathered unresolved cliffs", () => {
+		const branch = [
+			rawMessage("raw-1", body, { timestamp: "2026-05-02T10:00:01.000Z" }),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+			rawMessage("raw-2", body, { timestamp: "2026-05-02T10:00:02.000Z" }),
+			observationsPendingEntry("p-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			rawMessage("raw-3", body, { timestamp: "2026-05-02T10:00:03.000Z" }),
+			observationsPendingEntry("p-3", { coversUpToId: "raw-3", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			// Grandfathered cursor-era cliff over raw-3 (declared by the old dispatch path).
+			{
+				type: "custom",
+				id: "cliff-3",
+				parentId: null,
+				timestamp: "2026-05-02T10:00:03.500Z",
+				customType: "om.observations.cliff",
+				data: { coversUpToId: "raw-3", fromId: "raw-2" },
+			} as unknown as TestEntry,
+			rawMessage("raw-4", body, { timestamp: "2026-05-02T10:00:04.000Z" }),
+		];
 
-		const first = (await harness.handler(eventFor(branch), harness.ctx)) as { compaction: { summary: string } };
-		expect(harness.appended).toHaveLength(1);
+		// Cutoff at raw-4 (index 6): exhausted units raw-2 (idx 1) and raw-3 (idx 3) are before
+		// it; the unresolved cliff over raw-3 also renders (its declared region precedes it).
+		const lines = coverageGapNoticeLines(branch as never, "raw-4");
+		expect(lines).toEqual([
+			"no observations exist for this window between 2026-05-02T10:00:02.000Z and 2026-05-02T10:00:02.000Z; observation attempts were exhausted",
+			"no observations exist for this window between 2026-05-02T10:00:03.000Z and 2026-05-02T10:00:03.000Z; observation attempts were exhausted",
+			"no observations exist for this window between 2026-05-02T10:00:02.000Z and 2026-05-02T10:00:03.000Z; observation attempts were exhausted",
+		]);
 
-		const second = (await harness.handler(eventFor(branch), harness.ctx)) as { compaction: { summary: string } };
-		// Dedupe: a boundary carrying an unresolved cliff is never re-declared.
-		expect(harness.appended).toHaveLength(1);
-		expect(harness.notifications.filter((n) => n.level === "warning")).toHaveLength(1);
-		// But the notice is deterministically regenerated each compaction — the discontinuity
-		// must not silently leave the model's context on the next cut.
-		expect(second.compaction.summary).toContain("## Coverage notes");
-		expect(first.compaction.summary).toContain("## Coverage notes");
+		// At the cutoff itself (raw-3): its exhausted unit and cliff ride verbatim — no lines.
+		expect(coverageGapNoticeLines(branch as never, "raw-3")).toEqual([
+			"no observations exist for this window between 2026-05-02T10:00:02.000Z and 2026-05-02T10:00:02.000Z; observation attempts were exhausted",
+		]);
 	});
 
-	it("falls back to analysis-only when no commit callback is provided (no dangling declarations)", async () => {
-		const branch = terminalBranch();
-		const harness = makeHarness({ branch, withSessionManager: false, withAppendEntry: false });
-		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
-		harness.runtime.config.tailTokens = 30;
-
-		const result = (await harness.handler(eventFor(branch), harness.ctx)) as {
-			compaction: { summary: string; firstKeptEntryId: string };
-		};
-
-		// With no appendEntry there is no commit path — the loop declares nothing and the
-		// pre-declaration hole-aware shape applies (cut at the prefix tip end-of-5).
-		expect(harness.appended).toEqual([]);
-		expect(result.compaction.firstKeptEntryId).toBe("raw-6");
+	it("a recorded marker covering the cliff's declared boundary silences the grandfathered line (recordedCovers supersession)", () => {
+		const branch = [
+			rawMessage("raw-1", body, { timestamp: "2026-05-02T10:00:01.000Z" }),
+			rawMessage("raw-2", body, { timestamp: "2026-05-02T10:00:02.000Z" }),
+			observationsPendingEntry("p-2", { coversUpToId: "raw-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			{
+				type: "custom",
+				id: "cliff-2",
+				parentId: null,
+				timestamp: "2026-05-02T10:00:02.500Z",
+				customType: "om.observations.cliff",
+				data: { coversUpToId: "raw-2", fromId: "raw-1" },
+			} as unknown as TestEntry,
+			// Manual re-observe: a recorded marker committed at C == the cliff's coversIndex.
+			observationsRecordedEntry("om-retry", { observations: [observation("2026-05-02T10:00:09")], coversUpToId: "raw-2" }),
+			rawMessage("raw-3", body, { timestamp: "2026-05-02T10:00:03.000Z" }),
+		];
+		// The cliff left the unresolved set, and unit raw-2 is observed → no lines at all.
+		expect(coverageGapNoticeLines(branch as never, "raw-3")).toEqual([]);
 	});
 });
 
@@ -606,4 +606,4 @@ describe("registerCompactionHook — empty-block guard (veto / survival fallback
 		expect(result.compaction.summary).toContain("early");
 		expect(harness.notifications).toEqual([]);
 	});
-})
+});

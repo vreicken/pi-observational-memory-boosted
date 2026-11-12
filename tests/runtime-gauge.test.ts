@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { coveredPrefix, rawTokensAfterIndex, rawTokensSinceObservationCoverage } from "../src/ledger/index.js";
+import { rawTokensAfterIndex } from "../src/ledger/index.js";
 import { Runtime } from "../src/runtime.js";
 import {
 	observation,
@@ -34,15 +34,33 @@ function gaugeFor(runtime: Runtime, branch: TestEntry[], windowSource?: { model?
 }
 
 /**
- * The "next observer" gauge must be HOLE-HONEST (T3 AC6): it counts raw tokens past the
- * covered-prefix tip, not past the latest committed marker. A chain where chunk 7 committed
- * while chunk 6 never did has committed markers beyond an open hole — the old gauge read the
- * latest marker and reported 0, so the dispatch clock could never reach the chunk budget and
- * the hole would never be re-selected.
+ * The "next observer" gauge is a LEGACY display placeholder (task 6090069b AC 5): the old
+ * "N tokens until the next observer" clock premise is dead under the unit-based trigger —
+ * dispatch fires at the next settled turn with unobserved units, no token countdown exists.
+ * The gauge keeps rendering for layout stability: its value counts raw tokens past the LAST
+ * OBSERVED canonical unit end (the unobserved tail's size), and the max stays `chunkTokens`
+ * as a cosmetic constant. Partition and dispatch never read it.
  */
-describe("refreshFooterGauges — next-observer gauge (T3 AC6)", () => {
-	function holeBranch(): TestEntry[] {
-		return [
+describe("refreshFooterGauges — next-observer gauge (legacy unobserved-tail display, AC 5)", () => {
+	it("counts the unobserved tail after the last observed unit end, max stays chunkTokens", () => {
+		const branch: TestEntry[] = [
+			rawMessage("raw-1", body),
+			rawMessage("raw-2", body),
+			rawMessage("raw-3", body),
+			rawMessage("raw-4", body),
+			observationsRecordedEntry("om-4", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-4" }),
+			rawMessage("raw-5", body),
+			rawMessage("raw-6", body),
+		];
+		// Units raw-5 and raw-6 are unobserved; the last observed unit ends at raw-4.
+		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensAfterIndex(branch, 3));
+		expect(gaugeFor(enabledRuntime(), branch)).toBe(20); // raw-5 + raw-6
+	});
+
+	it("a pending (unobserved) unit does not anchor the gauge — only an observed unit end does", () => {
+		// The old T3 AC6 hole-honesty premise is gone with the cursor: the gauge is cosmetic,
+		// so the pin here is simply that a failed attempt marker never anchors the countdown.
+		const branch: TestEntry[] = [
 			rawMessage("raw-1", body),
 			rawMessage("raw-2", body),
 			rawMessage("raw-3", body),
@@ -57,36 +75,22 @@ describe("refreshFooterGauges — next-observer gauge (T3 AC6)", () => {
 				fallbackAttempts: 0,
 			}),
 			rawMessage("raw-7", body),
-			observationsRecordedEntry("om-7", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "raw-7" }),
 		];
-	}
-
-	it("counts raw tokens from the covered-prefix tip, not the latest committed marker", () => {
-		const branch = holeBranch();
-		// The hole is OPEN: om-7 is blocked by pending-6, so the prefix stalls at raw-5.
-		expect(coveredPrefix(branch)).toEqual({ tipId: "raw-5", tipIndex: 4 });
-		// The old, hole-blind number is 0 (latest marker covers raw-7) — it never fires dispatch.
-		expect(rawTokensSinceObservationCoverage(branch)).toBe(0);
-		// Hole-honest: raw-6 + raw-7 (20 tok) sit behind the tip and keep counting.
+		// Last observed unit end: raw-5 (the pending marker is not an observation).
 		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensAfterIndex(branch, 4));
-		expect(gaugeFor(enabledRuntime(), branch)).toBe(20);
+		expect(gaugeFor(enabledRuntime(), branch)).toBe(20); // raw-6 + raw-7
 	});
 
-	it("is byte-identical to the latest-marker gauge on a hole-free chain", () => {
-		const branch = [
+	it("reads zero once every unit is observed", () => {
+		const branch: TestEntry[] = [
 			rawMessage("raw-1", body),
 			rawMessage("raw-2", body),
-			rawMessage("raw-3", body),
-			rawMessage("raw-4", body),
-			observationsRecordedEntry("om-4", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-4" }),
-			rawMessage("raw-5", body),
-			rawMessage("raw-6", body),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-2" }),
 		];
-		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensSinceObservationCoverage(branch));
-		expect(gaugeFor(enabledRuntime(), branch)).toBe(20); // raw-5 + raw-6
+		expect(gaugeFor(enabledRuntime(), branch)).toBe(0);
 	});
 
-	it("reads the whole raw tail on a fresh frontier (nothing committed yet)", () => {
+	it("reads the whole raw tail on a fresh frontier (nothing observed yet)", () => {
 		const branch = [rawMessage("raw-1", body), rawMessage("raw-2", body)];
 		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensAfterIndex(branch, -1));
 	});
@@ -94,7 +98,10 @@ describe("refreshFooterGauges — next-observer gauge (T3 AC6)", () => {
 	it("leaves the footer alone while om is off", () => {
 		const runtime = new Runtime();
 		const spy = vi.spyOn(runtime.status, "setGauges");
-		runtime.refreshFooterGauges(holeBranch(), null);
+		runtime.refreshFooterGauges(
+			[rawMessage("raw-1", body), rawMessage("raw-2", body)],
+			null,
+		);
 		expect(spy).not.toHaveBeenCalled();
 		spy.mockRestore();
 	});
@@ -106,7 +113,7 @@ describe("refreshFooterGauges — engagement floor (observeFromTokens)", () => {
 		return [rawMessage("raw-1", body), rawMessage("raw-2", body)];
 	}
 
-	it("below the floor the gauge renders the engagement countdown (rawTotal → floor), not the chunk countdown", () => {
+	it("below the floor the gauge renders the engagement countdown (rawTotal → floor), not the tail countdown", () => {
 		const runtime = enabledRuntime(20, 100);
 		const spy = vi.spyOn(runtime.status, "setGauges");
 		runtime.refreshFooterGauges(smallBranch(), null);
@@ -117,7 +124,7 @@ describe("refreshFooterGauges — engagement floor (observeFromTokens)", () => {
 		expect(gauges).toMatchObject({ nextValue: 20, nextMax: 100 });
 	});
 
-	it("equality engages: rawTotal == floor renders the normal chunk countdown", () => {
+	it("equality engages: rawTotal == floor renders the normal tail countdown", () => {
 		const runtime = enabledRuntime(20, 20);
 		const spy = vi.spyOn(runtime.status, "setGauges");
 		runtime.refreshFooterGauges(smallBranch(), null);
@@ -127,7 +134,7 @@ describe("refreshFooterGauges — engagement floor (observeFromTokens)", () => {
 		expect(gauges).toMatchObject({ nextValue: 20, nextMax: 20 });
 	});
 
-	it("above the floor the gauge is unchanged (chunk countdown from the covered-prefix tip)", () => {
+	it("above the floor the gauge is unchanged (tail countdown from the last observed unit end)", () => {
 		const runtime = enabledRuntime(20, 10);
 		const branch = [
 			rawMessage("raw-1", body),
@@ -138,8 +145,8 @@ describe("refreshFooterGauges — engagement floor (observeFromTokens)", () => {
 		runtime.refreshFooterGauges(branch, null);
 		const gauges = spy.mock.calls.at(-1)?.[0];
 		spy.mockRestore();
-		// raw-2 (10 tok) sits behind the covered-prefix tip — the engaged countdown is the
-		// hole-honest T3 AC6 number, not the raw total.
+		// raw-2 (10 tok) sits past the last observed unit end — the engaged countdown is the
+		// unobserved-tail number, not the raw total.
 		expect(gauges).toMatchObject({ nextValue: 10, nextMax: 20 });
 	});
 });
@@ -179,14 +186,14 @@ describe("refreshFooterGauges — window-aware limits (percent dials)", () => {
 		expect(fullGauges(runtime, rawBranch()).ctxMax).toBe(150_000);
 	});
 
-	it("the engaged gauge (above the floor) is unchanged in shape — chunk countdown from the prefix tip", () => {
-		const runtime = enabledRuntime(20); // chunkTokens 20
+	it("the engaged gauge (above the floor) is unchanged in shape — tail countdown, legacy chunkTokens max", () => {
+		const runtime = enabledRuntime(20); // chunkTokens 20 — legacy cosmetic max (AC 5)
 		const branch = [
 			rawMessage("raw-1", body),
 			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
 			rawMessage("raw-2", body),
 		];
-		// 10 tok past the tip, floor 0 (disabled) — resolved floor stays 0 with a window present.
+		// 10 tok of unobserved tail, floor 0 (disabled) — resolved floor stays 0 with a window.
 		expect(gaugeFor(runtime, branch, { model: { contextWindow: 128_000 } })).toBe(10);
 	});
 })
