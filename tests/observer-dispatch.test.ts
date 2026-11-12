@@ -473,6 +473,25 @@ describe("tiny-unit verbatim tier (AC 5 / AC 9(g)) — deterministic, no observe
 		}
 	});
 
+	it("a thinking-only assistant fragment contributes no placeholder to a verbatim observation", async () => {
+		// task 5e11c803: excluded thinking is skipped silently, so the fragment joining the
+		// unit's parts is empty — no "[non-text content omitted]" leaks into the observation.
+		const env = makeEnv({
+			branch: [
+				rawMessage("u1", "hi"),
+				rawMessage("a1", "", {
+					message: { role: "assistant", content: [{ type: "thinking", thinking: "private deliberation" }] },
+				}),
+			],
+		});
+		await env.settle();
+
+		const records = recorded(env);
+		expect(records).toHaveLength(1);
+		const data = records[0].data as { observations: Array<{ content: string }> };
+		expect(data.observations.map((o) => o.content)).toEqual(["User message: hi"]);
+	});
+
 	it("a recorded verbatim unit is observed — a later boundary event neither re-records nor re-dispatches it", async () => {
 		const env = makeEnv({ branch: [rawMessage("u1", "hi"), toolResultMessage("t1", "ok")], fireInitialEvent: false });
 		env.event();
