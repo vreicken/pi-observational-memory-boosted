@@ -78,6 +78,41 @@ describe("spawnWorker stdin transport (nocka_task a29adc56)", () => {
 		expect(res).toEqual({ code: 7, signal: null, stderr: "boom\n" });
 	});
 
+	// Guards the other half of the `stdio[0]` ternary: no `stdin` option must mean "ignore",
+	// never a pipe nobody closes. A regression to always-pipe would make a reading child wait
+	// on a pipe that is never ended — pi blocks on stdin to EOF before its first prompt, so the
+	// worker would hang forever. The child below reads stdin, so only an ended-or-ignored stdin
+	// lets it exit at all.
+	it("without a stdin option the child's stdin is closed, not an open pipe a reader would wait on", async () => {
+		const res = await spawnWorker({
+			argv: [
+				node,
+				"-e",
+				'let n=0; process.stdin.on("data",(d)=>{n+=d.length}); process.stdin.on("end",()=>{process.stderr.write("eof "+n); process.exit(0)})',
+			],
+			cwd: dir,
+			env: process.env,
+		});
+		expect(res).toEqual({ code: 0, signal: null, stderr: "eof 0" });
+	});
+
+	// An empty-string payload is still a payload (`!== undefined`): the pipe is opened, ended
+	// immediately, and the child sees a clean zero-byte EOF. Nothing on the dispatch paths sends
+	// "", but the guard's semantics are the thing this pins.
+	it("treats an empty-string payload as a payload: pipe opened, ended, zero-byte EOF", async () => {
+		const res = await spawnWorker({
+			argv: [
+				node,
+				"-e",
+				'let n=0; process.stdin.on("data",(d)=>{n+=d.length}); process.stdin.on("end",()=>{process.stderr.write("eof "+n); process.exit(0)})',
+			],
+			cwd: dir,
+			env: process.env,
+			stdin: "",
+		});
+		expect(res).toEqual({ code: 0, signal: null, stderr: "eof 0" });
+	});
+
 	it("closes stdin (end) so a reading child sees EOF", async () => {
 		// If the pipe were left open the child would hang on its read and the run would time
 		// out; seeing "end" is the EOF proof.
