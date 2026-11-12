@@ -11,6 +11,7 @@ import {
 	latestCoverageMarkerId,
 	rawTokensAfterIndex,
 	rawTokensSinceDropCoverage,
+	rawTokensSinceLastCompaction,
 	rawTokensSinceObservationCoverage,
 } from "../src/ledger/index.js";
 import {
@@ -101,5 +102,27 @@ describe("ledger progress helpers", () => {
 		expect(earlierCoverageMarkerId(entries, "raw-1", undefined)).toBe("raw-1");
 		expect(earlierCoverageMarkerId(entries, "missing", "raw-2")).toBe("raw-2");
 		expect(earlierCoverageMarkerId(entries, "missing-a", "missing-b")).toBeUndefined();
+	});
+
+	it("counts raw tokens since the last compaction's kept start, falling back to the compaction itself", () => {
+		const noCompaction = [textCustomMessage("raw-1", "aaaa"), textCustomMessage("raw-2", "bbbbbbbb")];
+		expect(rawTokensSinceLastCompaction(noCompaction)).toBe(3); // raw-1 + raw-2
+
+		const resolvable = [
+			textCustomMessage("raw-1", "aaaa"),
+			compactionEntry("cmp-1", { firstKeptEntryId: "raw-2" }),
+			textCustomMessage("raw-2", "bbbbbbbb"),
+			textCustomMessage("raw-3", "cccccccccccc"),
+		];
+		// Resolvable kept start: only the verbatim tail after it (raw-2 + raw-3) is "since".
+		expect(rawTokensSinceLastCompaction(resolvable)).toBe(5);
+
+		const unresolvable = [
+			textCustomMessage("raw-1", "aaaa"),
+			compactionEntry("cmp-1", { firstKeptEntryId: "dropped-by-rewind" }),
+			textCustomMessage("raw-2", "bbbbbbbb"),
+		];
+		// Unresolvable kept start: fail open on everything AFTER the compaction entry.
+		expect(rawTokensSinceLastCompaction(unresolvable)).toBe(2);
 	});
 });

@@ -195,6 +195,38 @@ describe("registerCompactCommand", () => {
 		expect(notifications.length).toBe(before);
 	});
 
+	it("does NOT refuse when a canonical unit is already observed — the scan's coverage proxy is live", async () => {
+		// The re-based pre-check (AC 6): a recorded marker at a canonical unit end means the
+		// projection WOULD hold observations — even with an empty memory root (no journey, no map).
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		const root = mkdtempSync(join(tmpdir(), "om-compact-observed-"));
+		createdCompactRoots.push(root);
+		runtime.memoryRoot = join(root, ".memory", "sess-1");
+		registerCompactCommand(pi, runtime);
+		let compacted = false;
+		const branch: TestEntry[] = [
+			rawMessage("u1", "a turn"),
+			toolResultMessage("t1", "done"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:00")], coversUpToId: "t1" }),
+			rawMessage("u2", "another turn"),
+			toolResultMessage("t2", "also done"),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:01:00")], coversUpToId: "t2" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			compact: () => (compacted = true),
+			sessionManager: { getBranch: () => branch, getEntries: () => branch, getSessionId: () => "sess-1" },
+			getContextUsage: () => ({ tokens: 40_000 }),
+			model: { contextWindow: 128_000 },
+		} as Partial<CtxStub>);
+
+		await commandHandler(commands, "om:compact").handler("", ctx as unknown as ExtensionCommandContext);
+
+		expect(compacted).toBe(true);
+		expect(notifications.filter((n) => n.level === "warning")).toEqual([]);
+	});
+
 	it("refuses without invoking ctx.compact when the block would render empty", async () => {
 		// No covered boundary, no cliff, no journey, no map → the hook would veto after the
 		// observer wait; the command pre-checks (cheap, approximate) and refuses outright.

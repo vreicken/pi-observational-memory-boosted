@@ -27,6 +27,8 @@ import { dispatchObserver, evaluateObserverTriggers } from "../src/hooks/observe
 import { Runtime } from "../src/runtime.js";
 import type { TestEntry } from "./fixtures/session.js";
 import {
+	branchSummary,
+	customMessage,
 	observation,
 	observationsPendingEntry,
 	observationsRecordedEntry,
@@ -48,6 +50,11 @@ function opener(id: string, chars = 800): TestEntry {
 /** One canonical unit: opener user message + tool result glued to it (end id = the result's id). */
 function unitEntries(n: number): TestEntry[] {
 	return [opener(`u${n}`), toolResultMessage(`t${n}`, `result ${n}`)];
+}
+
+/** A standalone assistant-text entry (a glue kind — no toolCall block). */
+function assistantText(id: string, text: string): TestEntry {
+	return rawMessage(id, text, { message: { role: "assistant", content: [{ type: "text", text }] } });
 }
 
 /** A branch of `count` canonical units (settled — each holds a toolResult), with markers seeded per unit. */
@@ -423,6 +430,83 @@ describe("hunter loop mechanics", () => {
 		await env.settle();
 		const argv = vi.mocked(buildWorkerArgv).mock.calls[0][0] as { workerExtensions?: string[] };
 		expect(argv.workerExtensions).toEqual([]);
+	});
+});
+
+describe("tiny-unit verbatim tier (AC 5 / AC 9(g)) — deterministic, no observer, no attempt slot", () => {
+	function recorded(env: Env) {
+		return env.appended.filter((a) => a.customType === "om.observations.recorded");
+	}
+
+	it("a tiny settled unit is recorded verbatim with no spawn and no attempt marker", async () => {
+		const env = makeEnv({ branch: [rawMessage("u1", "hi"), toolResultMessage("t1", "ok")] });
+		await env.settle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(0);
+		const records = recorded(env);
+		expect(records).toHaveLength(1);
+		const data = records[0].data as { coversUpToId: string; observations: Array<{ content: string }> };
+		expect(data.coversUpToId).toBe("t1");
+		expect(data.observations.map((o) => o.content)).toEqual(["User message: hi | ok"]);
+		// Verbatim consumes no attempt slot: no pending marker is ever committed for it.
+		expect(env.appended.filter((a) => a.customType === "om.observations.pending")).toHaveLength(0);
+	});
+
+	it("labels the observation by the unit's first entry kind (tool result, assistant, custom message, branch summary)", async () => {
+		const cases: Array<{ branch: TestEntry[]; endId: string; content: string }> = [
+			{ branch: [toolResultMessage("t1", "orphan result")], endId: "t1", content: "Tool result: orphan result" },
+			{ branch: [assistantText("a1", "thought it through")], endId: "a1", content: "Assistant message: thought it through" },
+			{ branch: [customMessage("c1", "a side note")], endId: "c1", content: "Custom message: a side note" },
+			{ branch: [branchSummary("s1", "prior summary")], endId: "s1", content: "Branch summary: prior summary" },
+		];
+		for (const testCase of cases) {
+			vi.clearAllMocks();
+			vi.mocked(readWorkerCost).mockReturnValue(undefined);
+			const env = makeEnv({ branch: testCase.branch });
+			await env.settle();
+			expect(spawnWorker).toHaveBeenCalledTimes(0);
+			const records = recorded(env);
+			expect(records).toHaveLength(1);
+			const data = records[0].data as { coversUpToId: string; observations: Array<{ content: string }> };
+			expect(data.coversUpToId).toBe(testCase.endId);
+			expect(data.observations.map((o) => o.content)).toEqual([testCase.content]);
+		}
+	});
+
+	it("a recorded verbatim unit is observed — a later boundary event neither re-records nor re-dispatches it", async () => {
+		const env = makeEnv({ branch: [rawMessage("u1", "hi"), toolResultMessage("t1", "ok")], fireInitialEvent: false });
+		env.event();
+		expect(recorded(env)).toHaveLength(1);
+
+		env.event();
+		expect(recorded(env)).toHaveLength(1);
+		expect(spawnWorker).toHaveBeenCalledTimes(0);
+	});
+
+	it("a unit just over the threshold still goes to the observer, never the verbatim tier", async () => {
+		// 520 chars ≈ 130 tok, plus the 1-token result → 131 > the 130-token threshold.
+		const env = makeEnv({ branch: [rawMessage("u1", "x".repeat(520)), toolResultMessage("t1", "ok")] });
+		await env.settle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		expect(recorded(env)).toHaveLength(0);
+	});
+});
+
+describe("AC 8 — the partition is config-immune: no config knob moves unit boundaries", () => {
+	it("chunkTokens (demoted to a display/margin knob) never changes the dispatch slice or selection", async () => {
+		const slicesFor = (chunkTokens: number): string[] => {
+			vi.clearAllMocks();
+			vi.mocked(readWorkerCost).mockReturnValue(undefined);
+			const env = makeEnv({ branch: unitBranch(5, { observed: [1, 2] }), fireInitialEvent: false });
+			env.runtime.config.chunkTokens = chunkTokens;
+			env.event();
+			return vi.mocked(spawnWorker).mock.calls.map((_call, i) => chunkTextOf(i));
+		};
+		const tiny = slicesFor(1);
+		const huge = slicesFor(1_000_000);
+		expect(tiny).toHaveLength(3); // units 3, 4, 5 — selection is kind-derived, never budget-derived
+		expect(huge).toEqual(tiny);
 	});
 });
 
