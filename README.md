@@ -128,7 +128,7 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "evictionWindowTokens": 40000,       // only spans in the [tailTokens, evictionWindowTokens] depth band evict
     "models": {
       "observer":     { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "low" },
-      "consolidator": { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "medium" }
+      "consolidator": { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "high" }
     },
     "passive": false,
     "debugLog": false

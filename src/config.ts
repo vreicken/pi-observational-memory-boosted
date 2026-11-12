@@ -74,7 +74,8 @@ export const DEFAULTS: Config = {
 	resumeAfterMidRunCompaction: true,
 	models: {
 		observer: { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "low" },
-		consolidator: { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "medium" },
+		// v4.1 flash supports off/low/high/max (commandcode catalog) — no medium.
+		consolidator: { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "high" },
 	},
 	enabledByDefault: true,
 	passive: false,
