@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import { serializeBranchEntries, sourceEntryPlainText, truncateRecordContent, MAX_RECORD_CONTENT_CHARS } from "../src/ledger/serialize.js";
 import {
-	assistantToolCallMessage,
 	branchSummary,
 	compactionEntry,
 	customMessage,
