@@ -127,8 +127,8 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "evictionMinTokens": 5000,           // span size below which eviction is skipped
     "evictionWindowTokens": 40000,       // only spans in the [tailTokens, evictionWindowTokens] depth band evict
     "models": {
-      "observer":     { "provider": "anthropic", "id": "claude-sonnet-4-6", "thinking": "low" },
-      "consolidator": { "provider": "anthropic", "id": "claude-sonnet-4-6", "thinking": "medium" }
+      "observer":     { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "low" },
+      "consolidator": { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "medium" }
     },
     "passive": false,
     "debugLog": false

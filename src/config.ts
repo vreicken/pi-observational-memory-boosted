@@ -73,8 +73,8 @@ export const DEFAULTS: Config = {
 	observerConcurrency: 4,
 	resumeAfterMidRunCompaction: true,
 	models: {
-		observer: { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" },
-		consolidator: { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "medium" },
+		observer: { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "low" },
+		consolidator: { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "medium" },
 	},
 	enabledByDefault: true,
 	passive: false,
