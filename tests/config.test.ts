@@ -5,20 +5,39 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { DEFAULTS, loadConfig, modelChainFor, readEnvConfig, resolveLimits, sessionContextWindow } from "../src/config.js";
 
+const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
+
 let cwd: string;
+let agentDir: string;
+let savedAgentDir: string | undefined;
 
 beforeEach(() => {
 	cwd = mkdtempSync(join(tmpdir(), "om-config-"));
 	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	// `loadConfig` merges `<agent dir>/settings.json` into every result, so point the global layer
+	// at an empty temp dir: otherwise the assertions below silently depend on the machine's real
+	// global settings — and a user who sets `workerExtensions` globally (exactly how the worker
+	// whitelist is meant to be used) would turn this suite red.
+	savedAgentDir = process.env[AGENT_DIR_ENV];
+	agentDir = mkdtempSync(join(tmpdir(), "om-config-agent-"));
+	process.env[AGENT_DIR_ENV] = agentDir;
 });
 
 afterEach(() => {
+	if (savedAgentDir === undefined) delete process.env[AGENT_DIR_ENV];
+	else process.env[AGENT_DIR_ENV] = savedAgentDir;
 	rmSync(cwd, { recursive: true, force: true });
+	rmSync(agentDir, { recursive: true, force: true });
 });
 
 /** Write a project settings file under the `observational-memory` namespace. */
 function writeSettings(namespace: Record<string, unknown>): void {
 	writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ "observational-memory": namespace }), "utf-8");
+}
+
+/** Write the same namespace into the (temp) GLOBAL settings file. */
+function writeGlobalSettings(namespace: Record<string, unknown>): void {
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ "observational-memory": namespace }), "utf-8");
 }
 
 describe("loadConfig — settings normalization", () => {
@@ -118,9 +137,20 @@ describe("loadConfig — workerExtensions (the worker whitelist)", () => {
 		expect(loadConfig(cwd).workerExtensions).toEqual([]);
 	});
 
-	it("accepts a list of paths from the settings namespace", () => {
+	it("accepts a list of paths from the project settings namespace", () => {
 		writeSettings({ workerExtensions: ["/abs/ext.ts", "builtin:mcp", "npm:pi-commandcode-provider"] });
 		expect(loadConfig(cwd).workerExtensions).toEqual(["/abs/ext.ts", "builtin:mcp", "npm:pi-commandcode-provider"]);
+	});
+
+	it("accepts the whitelist from the GLOBAL settings layer too", () => {
+		writeGlobalSettings({ workerExtensions: ["npm:pi-commandcode-provider"] });
+		expect(loadConfig(cwd).workerExtensions).toEqual(["npm:pi-commandcode-provider"]);
+	});
+
+	it("lets the project layer replace the global whitelist rather than concatenating the two", () => {
+		writeGlobalSettings({ workerExtensions: ["/global/ext.ts", "builtin:mcp"] });
+		writeSettings({ workerExtensions: ["/project/ext.ts"] });
+		expect(loadConfig(cwd).workerExtensions).toEqual(["/project/ext.ts"]);
 	});
 
 	it("keeps an explicit empty array as an explicit empty array", () => {

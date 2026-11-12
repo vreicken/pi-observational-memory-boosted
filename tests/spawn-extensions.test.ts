@@ -35,6 +35,10 @@ describe("resolveWorkerExtensionEntries — config entries → argv-ready -e val
 		expect(resolveWorkerExtensionEntries([""], "/proj")).toEqual([]);
 	});
 
+	it("skips a bare npm: with no package name instead of resolving to the node_modules dir itself", () => {
+		expect(resolveWorkerExtensionEntries(["npm:"], "/proj", join("agent", "dir"))).toEqual([]);
+	});
+
 	it("keeps the sugar form inside a package name only after the npm: prefix", () => {
 		// A bare path that merely contains "npm:" is not sugar — it resolves as a relative path.
 		expect(resolveWorkerExtensionEntries(["some/npm:/thing"], "/proj")).toEqual([resolve("/proj", "some/npm:/thing")]);
