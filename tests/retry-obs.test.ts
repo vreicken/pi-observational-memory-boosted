@@ -92,6 +92,72 @@ function twoFailedBranch(): TestEntry[] {
 	];
 }
 
+/** One boundary attempted three times across both tiers — several pending markers, one covers id. */
+function multiAttemptBranch(): TestEntry[] {
+	return [
+		chunk("raw-1...", 40),
+		observationsPendingEntry("pending-1a", {
+			coversUpToId: "raw-1...",
+			outcome: "failed",
+			primaryAttempts: 1,
+			fallbackAttempts: 0,
+		}),
+		observationsPendingEntry("pending-1b", {
+			coversUpToId: "raw-1...",
+			outcome: "failed",
+			primaryAttempts: 2,
+			fallbackAttempts: 1,
+		}),
+		observationsPendingEntry("pending-1c", {
+			coversUpToId: "raw-1...",
+			outcome: "failed",
+			primaryAttempts: 2,
+			fallbackAttempts: 3,
+		}),
+		chunk("raw-2...", 40),
+	];
+}
+
+/** One boundary whose EARLIER marker is `"failed"` and whose LATEST marker is `"empty"`. */
+function failedThenEmptyBranch(): TestEntry[] {
+	return [
+		chunk("raw-1...", 40),
+		observationsPendingEntry("pending-1a", {
+			coversUpToId: "raw-1...",
+			outcome: "failed",
+			primaryAttempts: 2,
+			fallbackAttempts: 1,
+		}),
+		observationsPendingEntry("pending-1b", {
+			coversUpToId: "raw-1...",
+			outcome: "empty",
+			primaryAttempts: 2,
+			fallbackAttempts: 2,
+		}),
+		chunk("raw-2...", 40),
+	];
+}
+
+/** The same shape the other way round: latest `"failed"`, earlier `"empty"`. */
+function emptyThenFailedBranch(): TestEntry[] {
+	return [
+		chunk("raw-1...", 40),
+		observationsPendingEntry("pending-1a", {
+			coversUpToId: "raw-1...",
+			outcome: "empty",
+			primaryAttempts: 2,
+			fallbackAttempts: 1,
+		}),
+		observationsPendingEntry("pending-1b", {
+			coversUpToId: "raw-1...",
+			outcome: "failed",
+			primaryAttempts: 2,
+			fallbackAttempts: 2,
+		}),
+		chunk("raw-2...", 40),
+	];
+}
+
 type Env = {
 	runtime: Runtime;
 	pi: { appendEntry: (customType: string, data?: unknown) => void } & Record<string, unknown>;
@@ -101,6 +167,7 @@ type Env = {
 		sessionManager: { getBranch: () => TestEntry[]; getEntries: () => TestEntry[] };
 	};
 	appended: Array<{ customType: string; data?: unknown }>;
+	notifications: Array<{ message: string; level?: string }>;
 };
 
 function makeEnv(
@@ -126,15 +193,16 @@ function makeEnv(
 			} as TestEntry);
 		},
 	};
+	const notifications: Array<{ message: string; level?: string }> = [];
 	const ctx = {
 		hasUI: true,
-		ui: { notify: () => {} },
+		ui: { notify: (message: string, level?: string) => notifications.push({ message, level }) },
 		sessionManager: { getBranch: () => branch, getEntries: () => [] },
 	};
 
 	evaluateRetryObs(pi as never, runtime, ctx as never, { includeEmpty: false, ...overrides.options });
 
-	return { runtime, pi: pi as never, ctx: ctx as never, appended };
+	return { runtime, pi: pi as never, ctx: ctx as never, appended, notifications };
 }
 
 beforeEach(() => {
@@ -252,6 +320,78 @@ describe("/om:retry-obs — span anchoring (no cliff prerequisite)", () => {
 	});
 });
 
+describe("/om:retry-obs — latest-attempt selection, repeated markers, stale boundaries", () => {
+	it("collapses a boundary's repeated attempt markers into ONE region", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		// Three pending markers share covers id raw-1... (one per attempt, both tiers). The
+		// boundary is still ONE hole — a region per marker would spawn three workers.
+		const env = makeEnv({ branch: multiAttemptBranch() });
+		await env.runtime.whenObserversIdle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		const anchors = vi.mocked(selectSourceSlice).mock.calls.map((call) => [call[1], call[3]]);
+		expect(anchors).toEqual([[undefined, "raw-1..."]]);
+	});
+
+	it("the LATEST marker decides eligibility, in both directions", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		// failed → empty: the boundary's latest outcome is "empty", so the default filter
+		// excludes it. A `some(failed)` selection would dispatch anyway.
+		expect(makeEnv({ branch: failedThenEmptyBranch() }).appended).toEqual([]);
+		expect(spawnWorker).not.toHaveBeenCalled();
+
+		// empty → failed: the latest outcome is "failed", so it IS retried. A `some(empty)`
+		// exclusion would skip it.
+		const retried = makeEnv({ branch: emptyThenFailedBranch() });
+		await retried.runtime.whenObserversIdle();
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		expect(vi.mocked(selectSourceSlice).mock.calls.at(-1)?.[3]).toBe("raw-1...");
+	});
+
+	it("skips a stale/foreign boundary whose covers id is not on the branch, without disturbing the next region's anchor", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		const staleBranch: TestEntry[] = [
+			chunk("raw-1...", 40),
+			failedPending("pending-gone", "gone-1..."), // covers id unresolvable — nothing to anchor on
+			failedPending("pending-1", "raw-1..."),
+		];
+		const env = makeEnv({ branch: staleBranch });
+		await env.runtime.whenObserversIdle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		// The skipped boundary never becomes an anchor: the live region still starts at the
+		// branch head (undefined), not at the unresolvable id.
+		expect(vi.mocked(selectSourceSlice).mock.calls.map((call) => [call[1], call[3]])).toEqual([[undefined, "raw-1..."]]);
+		expect(env.notifications.map((n) => n.message).join(" ")).not.toContain("gone-1...");
+	});
+
+	it("warns and dispatches nothing for a boundary with no selectable raw slice", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		// A pending whose boundary is a LEDGER entry (not a source entry) and whose branch holds
+		// no source entries at all: the anchored slice comes back empty. Nothing to re-observe.
+		const degenerate: TestEntry[] = [
+			observationsRecordedEntry("om-x", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-0..." }),
+			failedPending("pending-x", "om-x"),
+		];
+		const env = makeEnv({ branch: degenerate });
+		await env.runtime.whenObserversIdle();
+
+		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(env.appended).toEqual([]);
+		expect(env.notifications).toEqual([
+			{ message: "om: retry skipped for om-x — no selectable raw slice", level: "warning" },
+		]);
+	});
+});
+
 describe("/om:retry-obs — empty regions (owner decision 1)", () => {
 	it("excludes all-empty regions by default", async () => {
 		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
@@ -313,6 +453,37 @@ describe("/om:retry-obs — targeting arg (owner decision 3)", () => {
 		expect(stdin).toContain("raw-2...".repeat(4));
 		expect(stdin).not.toContain("raw-1...".repeat(4));
 		expect(stdin).not.toContain("raw-3...".repeat(4));
+	});
+
+	it("parses `--include-empty` through the command handler, alone and composed with a target id", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		const branch = mixedOutcomeBranch();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.chunkTokens = 100;
+		const { handler } = registeredHandler(runtime);
+		const ctxLike = {
+			hasUI: true,
+			ui: { notify: () => {} },
+			sessionManager: { getBranch: () => branch, getEntries: () => [] },
+		};
+
+		// The raw argument string is the only user-facing surface: the flag must parse there.
+		await handler("--include-empty", ctxLike);
+		await runtime.whenObserversIdle();
+		expect(spawnWorker).toHaveBeenCalledTimes(3);
+
+		// Flag + arg compose: the flag widens eligibility to the empty boundary, the arg
+		// narrows the target set to it.
+		vi.mocked(spawnWorker).mockClear();
+		vi.mocked(selectSourceSlice).mockClear();
+		await handler("raw-2... --include-empty", ctxLike);
+		await runtime.whenObserversIdle();
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		expect(vi.mocked(selectSourceSlice).mock.calls.map((call) => call[3])).toEqual(["raw-2..."]);
 	});
 
 	it("an unknown/unresolvable id notifies and dispatches nothing", async () => {
