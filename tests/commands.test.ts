@@ -28,7 +28,7 @@ import { registerConsolidateCommand } from "../src/commands/consolidate.js";
 import { registerReconnectProvidersCommand } from "../src/commands/reconnect-providers.js";
 import { registerStatusCommand } from "../src/commands/status.js";
 import { evaluateConsolidatorTrigger } from "../src/hooks/consolidator-trigger.js";
-import { scanProviderCandidates, writeGlobalWorkerExtensions, readProjectWorkerExtensions, type ProviderCandidate } from "../src/providers/scan.js";
+import { scanProviderCandidates, writeGlobalWorkerExtensions, readGlobalWorkerExtensions, mergeWorkerExtensions, readProjectWorkerExtensions, type ProviderCandidate } from "../src/providers/scan.js";
 import { Runtime } from "../src/runtime.js";
 import { assistantToolCallMessage, observation, observationsCliffEntry, observationsPendingEntry, observationsRecordedEntry, rawMessage, contextEditEntry, type TestEntry } from "./fixtures/session.js";
 
@@ -577,7 +577,7 @@ const candidate: ProviderCandidate = {
 };
 
 describe("registerReconnectProvidersCommand", () => {
-	function stubCtx(overrides: { confirm?: (title: string, message: string) => Promise<boolean> } = {}): {
+	function stubCtx(overrides: { confirm?: (title: string, message: string) => Promise<boolean>; hasUI?: boolean } = {}): {
 		ctx: CtxStub & { ui: UIStub & { confirm: (title: string, message: string) => Promise<boolean> } };
 		notifications: Notification[];
 		confirms: Array<{ title: string; message: string }>;
@@ -585,6 +585,7 @@ describe("registerReconnectProvidersCommand", () => {
 		const notifications: Notification[] = [];
 		const confirms: Array<{ title: string; message: string }> = [];
 		const { ctx } = makeCtx({
+			hasUI: overrides.hasUI ?? true,
 			ui: {
 				notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }),
 				confirm: async (title: string, message: string) => {
@@ -616,6 +617,15 @@ describe("registerReconnectProvidersCommand", () => {
 		vi.mocked(scanProviderCandidates).mockResolvedValue([]);
 		vi.mocked(writeGlobalWorkerExtensions).mockClear();
 		vi.mocked(readProjectWorkerExtensions).mockReturnValue([]);
+		vi.mocked(readGlobalWorkerExtensions).mockReturnValue([]);
+	});
+
+	it("returns without scanning when there is no UI", async () => {
+		const { handler } = makeCommand();
+		const { ctx, notifications } = stubCtx({ hasUI: false });
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(scanProviderCandidates).not.toHaveBeenCalled();
+		expect(notifications).toHaveLength(0);
 	});
 
 	it("notifies when the scan finds no candidates and writes nothing", async () => {
@@ -666,6 +676,40 @@ describe("registerReconnectProvidersCommand", () => {
 		await handler.handler("", ctx as unknown as ExtensionCommandContext);
 		const warning = notifications.find((n) => n.level === "warning");
 		expect(warning?.message).toContain("shadows the global");
+	});
+
+	it("surfaces write failures as an error notification and leaves the runtime config alone", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		vi.mocked(writeGlobalWorkerExtensions).mockImplementationOnce(() => {
+			throw new Error("disk full");
+		});
+		const { handler, reloadConfig } = makeCommand();
+		const { ctx, notifications } = stubCtx();
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(notifications.at(-1)).toEqual({ message: "om:reconnect-providers: write failed — disk full", level: "error" });
+		expect(reloadConfig).not.toHaveBeenCalled();
+	});
+
+	it("stops with a no-op notice when every candidate is already whitelisted", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		vi.mocked(readGlobalWorkerExtensions).mockReturnValue([candidate.whitelistEntry]);
+		// The real merge keeps the existing entry and appends nothing new.
+		vi.mocked(mergeWorkerExtensions).mockReturnValueOnce([candidate.whitelistEntry]);
+		const { handler } = makeCommand();
+		const { ctx, notifications, confirms } = stubCtx();
+		await handler.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(confirms).toHaveLength(0);
+		expect(writeGlobalWorkerExtensions).not.toHaveBeenCalled();
+		expect(notifications.at(-1)?.message).toContain("all candidates already whitelisted");
+	});
+
+	it("lists the existing global entries in the candidate table", async () => {
+		vi.mocked(scanProviderCandidates).mockResolvedValue([candidate]);
+		vi.mocked(readGlobalWorkerExtensions).mockReturnValue(["npm:already-there"]);
+		const { handler } = makeCommand();
+		const { ctx, notifications } = stubCtx();
+		await handler.handler("print", ctx as unknown as ExtensionCommandContext);
+		expect(notifications[0]?.message).toContain("already in global om.workerExtensions: npm:already-there");
 	});
 
 	it("surfaces scan failures as an error notification", async () => {

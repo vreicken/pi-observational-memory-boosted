@@ -6,6 +6,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	collectSourceFiles,
 	deriveWhitelistEntry,
+	describeCandidate,
 	extractProviderName,
 	formatHitFiles,
 	type ProviderCandidate,
@@ -129,6 +130,21 @@ describe("deriveWhitelistEntry", () => {
 			agentDir,
 		);
 		expect(entry).toBe(pkgRoot);
+	});
+
+	it("keeps the absolute packageRoot for a PROJECT-scope npm package (not the user-scope dir)", () => {
+		// `npm:` source, but the package root lives outside `<agentDir>/npm/node_modules` — the
+		// sugar would resolve to the WRONG directory, so the absolute root is the honest form.
+		const projectRoot = join(tmpdir(), "om-project-npm", "node_modules", "pi-fake-provider");
+		const entry = deriveWhitelistEntry(
+			{
+				path: join(projectRoot, "index.ts"),
+				enabled: true,
+				metadata: { source: "npm:pi-fake-provider", scope: "project", origin: "package", packageRoot: projectRoot },
+			},
+			agentDir,
+		);
+		expect(entry).toBe(projectRoot);
 	});
 
 	it("uses the absolute entry path for a discovered file", () => {
@@ -338,6 +354,28 @@ describe("scanProviderCandidates", () => {
 });
 
 // ── display helpers ──────────────────────────────────────────────────────────────────────
+
+describe("describeCandidate", () => {
+	const base: ProviderCandidate = {
+		entryPath: "/agent/extensions/router-models.ts",
+		packageRoot: undefined,
+		source: "auto",
+		sourceKind: "discovered",
+		providerNames: ["router"],
+		hitFiles: ["/agent/extensions/router-models.ts"],
+		whitelistEntry: "/agent/extensions/router-models.ts",
+	};
+
+	it("renders provider name, source kind and the derived whitelist entry", () => {
+		expect(describeCandidate(base)).toBe("router — discovered — /agent/extensions/router-models.ts");
+	});
+
+	it("keeps an unextracted hit honest instead of inventing a name", () => {
+		expect(describeCandidate({ ...base, providerNames: [] })).toBe(
+			"(unextracted) — discovered — /agent/extensions/router-models.ts",
+		);
+	});
+});
 
 describe("formatHitFiles", () => {
 	it("shortens hits relative to the package root and caps the list", () => {
