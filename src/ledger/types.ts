@@ -5,6 +5,10 @@
  * content-hash ids, and the usage tier are all gone. An observation is the minimal
  * `{ timestamp, content, tokenCount }`; the precise event-`timestamp` doubles as the id
  * (the orchestrator guarantees uniqueness at commit — see ../ids.ts).
+ *
+ * Format change (decision 2026-11-13): id-timestamps are now UTC-qualified
+ * ("YYYY-MM-DDTHH:MM:SSZ", disambiguated as "…SS.NNZ"). Pre-swap ledgers carried local,
+ * offset-less ids; none are assumed to exist, so there is no migration or mixed-ledger handling.
  */
 
 /** Observer output committed by the orchestrator; the buffer tier. */
@@ -60,7 +64,8 @@ export type Entry = {
 /**
  * Minimal observation unit (decision 9 / L5).
  * - `timestamp`: the orchestrator-assigned precise, unique id-timestamp
- *   ("YYYY-MM-DDTHH:MM:SS" with an optional ".NN" disambiguator). Doubles as the id.
+ *   (UTC "YYYY-MM-DDTHH:MM:SSZ" with an optional ".NN" disambiguator before the trailing
+ *   "Z" — "…:00Z", "…:00.01Z", …). Doubles as the id.
  * - `content`: single-line plain prose.
  * - `tokenCount`: computed in code (never by the model).
  */

@@ -10,7 +10,7 @@ const RecordObservationsSchema = Type.Object({
 		Type.Object({
 			timestamp: Type.String({
 				pattern: OBSERVATION_TIMESTAMP_PATTERN,
-				description: "Observation time in local 'YYYY-MM-DD HH:MM' format.",
+				description: "Observation time in UTC 'YYYY-MM-DD HH:MM' format.",
 			}),
 			content: Type.String({
 				minLength: 1,

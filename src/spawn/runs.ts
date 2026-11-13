@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 
 /** What the observer model emits, before the orchestrator re-derives precise timestamp-ids. */
 export type RawObservation = {
-	timestamp: string; // "YYYY-MM-DD HH:MM"
+	timestamp: string; // "YYYY-MM-DD HH:MM" (UTC)
 	content: string;
 };
 

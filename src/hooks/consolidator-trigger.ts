@@ -181,7 +181,7 @@ function buildConsolidatorPrompt(
 	const obsLines = renderBatchObservationLines(promote, consolidatedBatchCoverageNotes(branch, promote));
 	return {
 		stdinPayload:
-			`Current local time: ${nowTimestamp()}\n\n` +
+			`Current UTC time: ${nowTimestamp()}\n\n` +
 			"You are folding the observations below into the durable topic files under .memory/. " +
 			"Use this exact time string in the `updated` front-matter of any file you write, and in any new JOURNEY.md entry.\n\n" +
 			"===== CURRENT MEMORY INDEX (generated; do not edit INDEX.md) =====\n" +

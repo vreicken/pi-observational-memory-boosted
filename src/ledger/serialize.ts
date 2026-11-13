@@ -4,18 +4,22 @@ function pad(n: number): string {
 	return n.toString().padStart(2, "0");
 }
 
-function fmtLocal(d: Date): string {
-	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+// UTC, minute precision — these strings are the chunk labels ("[User @ …]:") the observer model
+// copies verbatim into observation timestamps, and the "Current UTC time:" run headers. They must
+// stay UTC so the copied stamps match the UTC observation-id regime (decision 2026-11-13).
+function fmtUtc(d: Date): string {
+	return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
 function formatTimestamp(v: number | string | undefined): string {
 	if (v === undefined) return "????-??-?? ??:??";
 	const d = new Date(v);
-	return Number.isNaN(d.getTime()) ? "????-??-?? ??:??" : fmtLocal(d);
+	return Number.isNaN(d.getTime()) ? "????-??-?? ??:??" : fmtUtc(d);
 }
 
+/** "YYYY-MM-DD HH:MM" in UTC — run headers and the verbatim-tier model stamp. */
 export function nowTimestamp(): string {
-	return fmtLocal(new Date());
+	return fmtUtc(new Date());
 }
 
 export const MAX_RECORD_CONTENT_CHARS = 10_000;

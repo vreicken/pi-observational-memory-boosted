@@ -12,7 +12,14 @@ export function observationToLine(observation: Observation): string {
 	return `${observation.timestamp}  ${observation.content}`;
 }
 
-/** Sort observations chronologically by their timestamp-id (lexicographic == chronological). */
+/**
+ * Sort observations chronologically by their timestamp-id (lexicographic == chronological).
+ *
+ * Within-second exception (accepted, VR decision 2026-11-13): a disambiguated id ("…:00.01Z")
+ * sorts lexicographically BEFORE its plain base ("…:00Z") because '.' < 'Z' — so within one
+ * second, the emission order of same-second observations inverts. Chronological ordering is
+ * only guaranteed up to the second; ids.ts documents the same trade-off at the source.
+ */
 export function sortObservations(observations: Observation[]): Observation[] {
 	return [...observations].sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
 }
