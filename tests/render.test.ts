@@ -45,16 +45,22 @@ describe("renderSummary (Phase A — observations only)", () => {
 		expect(observationToLine(observation("2026-05-02T10:00:01", { content: "hi" }))).toBe("2026-05-02T10:00:01  hi");
 	});
 
-	it("sorts disambiguated same-minute ids in suffix order", () => {
+	it("sorts UTC ids chronologically across seconds, with the accepted within-second inversion", () => {
 		const sorted = sortObservations([
-			observation("2026-05-02T10:00:00.02"),
-			observation("2026-05-02T10:00:00"),
-			observation("2026-05-02T10:00:00.01"),
+			observation("2026-05-02T10:00:01.01Z"),
+			observation("2026-05-02T10:00:00Z"),
+			observation("2026-05-02T10:00:00.02Z"),
+			observation("2026-05-02T10:00:01Z"),
 		]);
+		// Across seconds the string order is chronological. WITHIN one second it inverts: a
+		// disambiguated id ("…:00.02Z") sorts before its plain base ("…:00Z") because '.' < 'Z'.
+		// Accepted misorder (task 0fcf0468, VR decision 2026-11-13 option b) — pinned so the
+		// documented trade-off cannot drift silently in either direction.
 		expect(sorted.map((o) => o.timestamp)).toEqual([
-			"2026-05-02T10:00:00",
-			"2026-05-02T10:00:00.01",
-			"2026-05-02T10:00:00.02",
+			"2026-05-02T10:00:00.02Z",
+			"2026-05-02T10:00:00Z",
+			"2026-05-02T10:00:01.01Z",
+			"2026-05-02T10:00:01Z",
 		]);
 	});
 });

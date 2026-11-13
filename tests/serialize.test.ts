@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { serializeBranchEntries, sourceEntryPlainText, truncateRecordContent, MAX_RECORD_CONTENT_CHARS } from "../src/ledger/serialize.js";
+import {
+	MAX_RECORD_CONTENT_CHARS,
+	nowTimestamp,
+	serializeBranchEntries,
+	sourceEntryPlainText,
+	truncateRecordContent,
+} from "../src/ledger/serialize.js";
 import {
 	branchSummary,
 	compactionEntry,
@@ -128,5 +134,46 @@ describe("serializeBranchEntries — per-kind block rendering", () => {
 		expect(assistant).toContain("[thinking: deliberation]");
 		expect(assistant).toContain("answer");
 		expect(assistant.match(/\[non-text content omitted\]/g)).toHaveLength(2);
+	});
+});
+
+describe("UTC timestamp rendering — chunk labels and run headers (task 0fcf0468 AC 1)", () => {
+	// The chunk labels ("[User @ …]:") are what the observer model copies into its observation
+	// timestamps, and ids.ts interprets a copied stamp as UTC. A regression to local getters
+	// would split the frame again with every id test still green, so pin the rendered strings in
+	// a NON-UTC zone — a binary serializing in UTC would otherwise pass a local-vs-UTC test by
+	// accident on a UTC host.
+	const originalTz = process.env.TZ;
+	beforeAll(() => {
+		process.env.TZ = "America/New_York";
+	});
+	afterAll(() => {
+		if (originalTz === undefined) delete process.env.TZ;
+		else process.env.TZ = originalTz;
+	});
+
+	it("renders a message label from the entry's UTC clock, not the machine's local clock", () => {
+		// 14:30Z is 10:30 in America/New_York (EDT): a local rendering would read 10:30.
+		// A message entry is rendered through serializeConversation, which reads the Message's own
+		// timestamp (the entry-level timestamp drives only the custom/branch-summary labels).
+		// The guard below fails loudly if the zone override did not take effect, so the label
+		// assertion can never pass vacuously against a UTC host clock.
+		expect(new Date("2026-06-25T14:30:00Z").getHours()).not.toBe(14);
+		const text = serializeBranchEntries([
+			rawMessage("u1", "hello", {
+				message: { role: "user", content: [{ type: "text", text: "hello" }], timestamp: "2026-06-25T14:30:00.000Z" },
+			}),
+		]);
+		expect(text).toContain("[User @ 2026-06-25 14:30]");
+	});
+
+	it("renders nowTimestamp() (the run header / verbatim-tier stamp) in UTC", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-06-25T14:30:00Z"));
+		try {
+			expect(nowTimestamp()).toBe("2026-06-25 14:30");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
