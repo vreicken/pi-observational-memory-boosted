@@ -287,6 +287,13 @@ describe("tool-result stub — threshold mechanics (task e7301ed3 AC 2)", () => 
 });
 
 describe("tool-result stub — the uniform policy (task e7301ed3 AC 3)", () => {
+	it("the owner-fixed head/tail pair is exactly 2000/500 chars", () => {
+		// AC 3 names the defaults; without this pin a quiet constant drift would still pass
+		// every other stub test (they are all computed from the exported constants).
+		expect(OBSERVER_STUB_HEAD_CHARS).toBe(2000);
+		expect(OBSERVER_STUB_TAIL_CHARS).toBe(500);
+	});
+
 	it("a built-in tool, bash, and an unknown/extension tool stub identically apart from the label", () => {
 		const body = "z".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 100);
 		const bodies = ["read", "bash", "fetch_url_firecrawl"].map((toolName) => {
@@ -448,7 +455,7 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		expect(text).not.toContain("Borrowed");
 	});
 
-	it("empty or redacted thinking borrows nothing (no text fallback)", () => {
+	it("empty thinking borrows nothing (no text fallback)", () => {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
 			stubResult("t0", "out"),
@@ -459,6 +466,30 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
 		expect(text).not.toContain("Borrowed");
 		expect(text).not.toContain("the withheld assessment's text");
+	});
+
+	it("redacted thinking borrows nothing", () => {
+		// pi represents a safety-redacted thinking block as a NON-EMPTY thinking block
+		// ({type:"thinking", thinking:"[Reasoning redacted]", redacted:true, thinkingSignature}):
+		// pi-ai dist/api/anthropic-messages.js, the `redacted_thinking` stream block. AC 5 lists
+		// redacted thinking next to empty thinking as a no-borrow condition, so the placeholder
+		// must not be borrowed as if it were the master's assessment — and an all-redacted entry
+		// must not fall back to its text either.
+		const branch = [
+			assistant("a0", { toolName: "bash", args: {} }),
+			stubResult("t0", "out"),
+			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
+			rawMessage("a1", "", {
+				message: {
+					role: "assistant",
+					content: [{ type: "thinking", thinking: "[Reasoning redacted]", redacted: true, thinkingSignature: "opaque-payload" }],
+				},
+			} as never),
+		];
+		const [unit0, unit1] = partitionBranch(branch as never);
+		const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
+		expect(text).not.toContain("Borrowed");
+		expect(text).not.toContain("Reasoning redacted");
 	});
 
 	it("a borrow borrows nothing when the next unit's first assistant entry is empty", () => {
