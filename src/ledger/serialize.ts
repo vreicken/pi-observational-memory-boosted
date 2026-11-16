@@ -24,6 +24,70 @@ export function nowTimestamp(): string {
 
 export const MAX_RECORD_CONTENT_CHARS = 10_000;
 
+// -----------------------------------------------------------------------------
+// Observer-payload tool-result stub (task e7301ed3) — payload layer ONLY.
+//
+// The master never sees the observer payload: renderSummary injects journey + memory map
+// + observation lines, never this text. Stubs here are therefore a VIEW, not a data loss:
+// the durable branch keeps full results, and the verbatim call record (`[name(JSON args)]`)
+// stays the re-derivation pointer. The policy is uniform and owner-fixed: ONE head/tail
+// pair for every tool, no tool-name classification and no exemption for unknown or
+// extension tools (extension tools bypass pi's built-in 50 KB cap and are where megabyte
+// results come from). Who decides what mattered is the master's job — the observer is the
+// second reader — so a stub never denies the observer raw output it was entitled to re-mine.
+// -----------------------------------------------------------------------------
+
+/** Head of an oversized tool result kept in the stub. */
+export const OBSERVER_STUB_HEAD_CHARS = 2_000;
+/** Tail of an oversized tool result kept in the stub. */
+export const OBSERVER_STUB_TAIL_CHARS = 500;
+
+// Fixed format overhead of the stub beyond head+tail: the " … [truncated N chars] … "
+// separators and marker (24 chars) plus generous slack for the digit count of N at absurd
+// sizes. The slack is what makes "a stub is never larger than its original" provable
+// without measuring: stub length ≤ HEAD+TAIL+OVERHEAD < original ≥ threshold+1.
+const STUB_FORMAT_OVERHEAD_CHARS = 50;
+
+/** Rendered length above which a tool result is stubbed (derived — not a config knob). */
+export const OBSERVER_STUB_THRESHOLD_CHARS =
+	OBSERVER_STUB_HEAD_CHARS + OBSERVER_STUB_TAIL_CHARS + STUB_FORMAT_OVERHEAD_CHARS;
+
+/**
+ * The plain text of a tool-result body for the observer payload, with non-text blocks
+ * rendered as explicit placeholders (consistent with the assistant-side
+ * "[non-text content omitted]"): an image-only result must never read as "the tool
+ * returned nothing". Legacy string content (pure text) passes through unchanged.
+ */
+function toolResultBodyText(content: unknown): string {
+	if (content == null) return "";
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "[non-text content omitted]";
+	const parts: string[] = [];
+	for (const block of content as Array<Record<string, unknown>>) {
+		if (block?.type === "text" && typeof block.text === "string") {
+			parts.push(block.text);
+			continue;
+		}
+		parts.push("[non-text content omitted]");
+	}
+	return parts.join("\n");
+}
+
+/**
+ * Stub body for an oversized result: status is carried on the label (see the tool-result
+ * branch of `serializeConversation`); the body is head + explicit truncation marker + tail.
+ * The dropped count N is the mass between the kept head and the kept tail — the marker's
+ * honesty is the point: a truncation is a truncation, never a silent absence.
+ */
+function stubToolResultBody(rendered: string): string {
+	const head = rendered.slice(0, OBSERVER_STUB_HEAD_CHARS);
+	const tail = rendered.slice(-OBSERVER_STUB_TAIL_CHARS);
+	const dropped = rendered.length - OBSERVER_STUB_HEAD_CHARS - OBSERVER_STUB_TAIL_CHARS;
+	const stub = `${head} … [truncated ${dropped} chars] … ${tail}`;
+	// Defensive floor: a stub must never be larger than what it replaces.
+	return stub.length < rendered.length ? stub : rendered;
+}
+
 export function truncateRecordContent(content: string): string {
 	if (content.length <= MAX_RECORD_CONTENT_CHARS) return content;
 	const head = content.slice(0, MAX_RECORD_CONTENT_CHARS);
@@ -88,7 +152,16 @@ export function serializeConversation(messages: Message[]): string {
 				if (!body) return null;
 				return `[Assistant @ ${time}]: ${body}`;
 			}
-			return `[Tool result for ${(msg as ToolResultMessage).toolName} @ ${time}]: ${textOnly(msg.content)}`;
+			// Tool result (observer payload): placeholder-aware body, stubbed past the threshold.
+			// Under the threshold the render is byte-identical to the historical textOnly render —
+			// no status suffix — so the stub only ever touches oversized results.
+			const toolMsg = msg as ToolResultMessage;
+			const rendered = toolResultBodyText(toolMsg.content);
+			if (rendered.length > OBSERVER_STUB_THRESHOLD_CHARS) {
+				const status = toolMsg.isError ? "error" : "ok";
+				return `[Tool result for ${toolMsg.toolName} @ ${time}] (${status}): ${stubToolResultBody(rendered)}`;
+			}
+			return `[Tool result for ${toolMsg.toolName} @ ${time}]: ${rendered}`;
 		})
 		.filter((line): line is string => line !== null)
 		.join("\n\n");
@@ -107,8 +180,11 @@ export type RenderableEntry = {
 /**
  * The plain text of one source entry — the raw content without the timestamp label wrapper
  * (used by the tiny-unit verbatim tier, which renders its own kind label). Mirrors the
- * per-kind rendering of `serializeBranchEntries` exactly; thinking stays excluded and
- * contributes no placeholder (it is private deliberation, not observation content).
+ * per-kind rendering of `serializeBranchEntries`, with ONE documented divergence: the
+ * verbatim tier does NOT stub oversized tool results — a tiny unit (< 130 tokens) can never
+ * hold one, and tool-result stubbing is an observer-payload policy (task e7301ed3). Thinking
+ * stays excluded and contributes no placeholder (it is private deliberation, not observation
+ * content).
  */
 export function sourceEntryPlainText(entry: RenderableEntry): string {
 	if (entry.type === "message" && entry.message) {
@@ -183,12 +259,99 @@ function isSourceRenderableEntry(entry: RenderableEntry): boolean {
 	return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
 }
 
+export type SourceAddressedOptions = {
+	/**
+	 * The canonical partition's NEXT unit's entries — the lookahead-borrow source. Omit
+	 * (or pass nothing) to suppress the borrow entirely: that is the explicit suppress
+	 * hook the batch-dispatch task (59dcd1f8, design point 9) uses to skip the borrow when
+	 * the borrowed-from unit is already inside the same batch.
+	 */
+	nextUnitEntries?: RenderableEntry[];
+};
+
+function messageRoleOf(entry: RenderableEntry): string | undefined {
+	if (entry.type !== "message" || !entry.message) return undefined;
+	return (entry.message as { role?: string }).role;
+}
+
+/**
+ * The lookahead borrow (task e7301ed3, design point 3) — the ONE place the borrow decision
+ * lives. When the unit ends on a tool result with no assistant entry after it (the result's
+ * interpretation was split off — an intervening user message or branch_summary opened the
+ * next unit), and that next unit holds an assistant entry, append that entry's assessment
+ * to the payload, visibly labelled, so the master's own judgment of the result sits next to
+ * it instead of a unit away. This is an extraction aid, not state: it applies whether or
+ * not the result was stubbed, and borrows commit nothing (the caller derives the next unit
+ * purely from the branch snapshot; borrows write no markers and no flags).
+ *
+ * What is borrowed: the first assistant entry's non-empty thinking blocks — or its text
+ * blocks when it carries no thinking at all. Thinking that is present but empty/redacted
+ * borrows nothing (no text fallback): an assessment the master deliberately withheld is not
+ * ours to substitute. Duplicate observations from a shared borrowed think are acceptable —
+ * fold and consolidation handle them.
+ *
+ * Returns undefined whenever nothing qualifies: no next unit, no assistant entry in it, no
+ * trailing uninterpreted tool result, or nothing borrowable in the assistant entry.
+ */
+function borrowedAssessment(entries: RenderableEntry[], nextUnitEntries?: RenderableEntry[]): string | undefined {
+	if (!nextUnitEntries?.length) return undefined;
+
+	// A tool result with no assistant entry after it, inside this unit?
+	let lastAssistant = -1;
+	let lastToolResult = -1;
+	for (let i = 0; i < entries.length; i++) {
+		const role = messageRoleOf(entries[i]);
+		if (role === "assistant") lastAssistant = i;
+		else if (role === "toolResult") lastToolResult = i;
+	}
+	if (lastToolResult === -1 || lastToolResult < lastAssistant) return undefined;
+
+	// The next unit's FIRST assistant entry is the assessment of what follows the split.
+	const assistantEntry = nextUnitEntries.find((entry) => messageRoleOf(entry) === "assistant");
+	if (!assistantEntry?.message) return undefined;
+	const content = (assistantEntry.message as { content?: unknown }).content;
+	if (typeof content === "string") return undefined; // no thinking/text blocks to borrow
+	if (!Array.isArray(content)) return undefined;
+
+	const blocks = content as Array<Record<string, unknown>>;
+	const thinking = blocks.filter(
+		(b) => b?.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim() !== "",
+	);
+	let borrowed: string[];
+	if (thinking.length > 0) {
+		borrowed = thinking.map((b) => `[thinking: ${b.thinking as string}]`);
+	} else {
+		// No thinking at all → the text is the assessment. Thinking present but empty/redacted
+		// falls through the filter with hasThinking true → borrows nothing.
+		const hasThinking = blocks.some((b) => b?.type === "thinking");
+		if (hasThinking) return undefined;
+		borrowed = blocks
+			.filter((b) => b?.type === "text" && typeof b.text === "string" && (b.text as string).trim() !== "")
+			.map((b) => b.text as string);
+	}
+	if (borrowed.length === 0) return undefined;
+
+	// The borrowed block carries the ASSESSMENT's own timestamp so observations distilled
+	// from it anchor to the entry that made the assessment, not to the borrowed-from unit's
+	// result. The block is NOT added to sourceEntryIds — the payload's ids stay the unit's own.
+	const msg = assistantEntry.message as { timestamp?: number | string };
+	const time = formatTimestamp(msg.timestamp ?? assistantEntry.timestamp);
+	return `[Borrowed from next unit — assistant assessment @ ${time}]:\n${borrowed.join("\n")}`;
+}
+
 /**
  * Serialize a slice of source entries into an observer prompt chunk, each block prefixed
  * with its source entry id. v1 observations carry no `sourceEntryIds`, but the labels keep
  * the chunk readable and let the orchestrator anchor timestamps to bounding source entries.
+ *
+ * When `options.nextUnitEntries` is supplied, a trailing uninterpreted tool result in the
+ * unit borrows the next unit's assistant assessment (see `borrowedAssessment`); the borrowed
+ * block is appended to the payload but is NOT a source entry of this unit.
  */
-export function serializeSourceAddressedBranchEntries(entries: RenderableEntry[]): SourceAddressedSerialization {
+export function serializeSourceAddressedBranchEntries(
+	entries: RenderableEntry[],
+	options: SourceAddressedOptions = {},
+): SourceAddressedSerialization {
 	const blocks: string[] = [];
 	const sourceEntryIds: string[] = [];
 	for (const entry of entries) {
@@ -198,5 +361,7 @@ export function serializeSourceAddressedBranchEntries(entries: RenderableEntry[]
 		sourceEntryIds.push(entry.id);
 		blocks.push(`[Source entry id: ${entry.id}]\n${rendered}`);
 	}
+	const borrow = borrowedAssessment(entries, options.nextUnitEntries);
+	if (borrow) blocks.push(borrow);
 	return { text: blocks.join("\n\n"), sourceEntryIds };
 }

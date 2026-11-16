@@ -9,6 +9,7 @@ import {
 	latestPendingAttemptFor,
 	nextPendingAttempt,
 	nowTimestamp,
+	partitionBranch,
 	rawTokensAfterIndex,
 	scanUnitFlags,
 	serializeSourceAddressedBranchEntries,
@@ -268,7 +269,18 @@ export async function dispatchObserver(
 	// AC 11: observer payload assembly is a single canonical serializer function over the
 	// canonical unit's entries (the interface the follow-up tool-result stub policy plugs
 	// into as a policy swap, not a codepath rewrite).
-	const { text: chunkText } = serializeSourceAddressedBranchEntries(unit.entries);
+	//
+	// Lookahead borrow source (task e7301ed3): the partition's NEXT unit, derived purely
+	// from the same branch snapshot (no await has run — the branch cannot have grown). The
+	// borrow decision itself lives in the serializer; passing `nextUnitEntries` here is the
+	// single hook the batch-dispatch task (59dcd1f8) will use to skip the borrow when the
+	// next unit is already inside its own batch. A manual retry re-derives the same next
+	// unit from the CURRENT branch — a grown branch may legitimately borrow differently;
+	// that is not a determinism violation (no caching to force it).
+	const nextUnit = partitionBranch(ctx.sessionManager.getBranch())[unit.index + 1];
+	const { text: chunkText } = serializeSourceAddressedBranchEntries(unit.entries, {
+		nextUnitEntries: nextUnit?.entries,
+	});
 
 	// Start toast is fired as a batch by evaluateObserverTriggers after the dispatch
 	// loop, not here, so simultaneous starts coalesce into one multi-line notify.

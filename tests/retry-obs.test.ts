@@ -491,6 +491,58 @@ describe("/om:retry-obs — success resolves the unit by canonical cover", () =>
 	});
 });
 
+describe("/om:retry-obs — payload determinism with the lookahead borrow (task e7301ed3 AC 7)", () => {
+	// Unit 1 ends on an uninterpreted tool result; unit 2 holds the assessing assistant.
+	// The retry payload borrows that assessment — and two invocations against the same
+	// branch snapshot must render it byte-identically.
+	function borrowRetryBranch(): TestEntry[] {
+		return [
+			rawMessage("u-1", "y".repeat(400)),
+			toolResultMessage("t-1", "result 1"),
+			observationsPendingEntry("p1", { coversUpToId: "t-1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			rawMessage("u-2", "y".repeat(400)),
+			rawMessage("a-2", "", {
+				message: {
+					role: "assistant",
+					content: [{ type: "thinking", thinking: "the result confirmed the config was already loaded" }],
+				},
+			}),
+			toolResultMessage("t-2", "result 2"),
+		];
+	}
+
+	it("two retry invocations against the same branch render byte-identical fenced chunks", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
+
+		const branch = borrowRetryBranch();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		const pi = { appendEntry: () => {} };
+		const ctx = {
+			hasUI: false,
+			sessionManager: { getBranch: () => branch, getEntries: () => [] },
+		};
+
+		evaluateRetryObs(pi as never, runtime, ctx as never, { includeEmpty: false });
+		await runtime.whenObserversIdle();
+		evaluateRetryObs(pi as never, runtime, ctx as never, { includeEmpty: false });
+		await runtime.whenObserversIdle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		const chunkOf = (call: number): string => {
+			const stdin = String((vi.mocked(spawnWorker).mock.calls[call][0] as { stdin: string }).stdin);
+			const match = stdin.match(/===== BEGIN CONVERSATION CHUNK[^\n]*\n([\s\S]*?)\n===== END CONVERSATION CHUNK/);
+			if (!match) throw new Error(`no fenced chunk in stdin: ${stdin.slice(0, 200)}`);
+			return match[1];
+		};
+		const first = chunkOf(0);
+		expect(first).toContain("[Borrowed from next unit — assistant assessment @ ");
+		expect(chunkOf(1)).toBe(first);
+	});
+});
+
 describe("/om:retry-obs — the catch-22 regression (AC7, unit-scanned)", () => {
 	it("a retry success at a failed HEAD unit flips the scan and releases the stranded recorded units", async () => {
 		// Before the retry: the head unit is exhausted, units 2/3 recorded. Exhausted units no

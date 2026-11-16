@@ -551,6 +551,72 @@ describe("AC 11 — payload assembly via the canonical serializer over the unit'
 	});
 });
 
+describe("lookahead borrow — concurrent k / k+1 dispatch (task e7301ed3 AC 5/6)", () => {
+	// Unit k = [user u1, toolResult t1] (ends on an uninterpreted result); unit k+1 =
+	// [user u2, assistant a2 (the assessment), toolResult t2]. Both settle in one event and
+	// dispatch CONCURRENTLY: k's payload borrows a2's assessment, k+1's payload is its own.
+	function borrowBranch(): TestEntry[] {
+		return [
+			opener("u1"),
+			toolResultMessage("t1", "result 1"),
+			opener("u2"),
+			rawMessage("a2", "", {
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "the result checked out; the flag was set" },
+						{ type: "text", text: "moving on" },
+					],
+				},
+			}),
+			toolResultMessage("t2", "result 2"),
+		];
+	}
+
+	it("unit k's payload carries the borrowed assessment; unit k+1's stays self-contained; markers stay per-unit", async () => {
+		const env = makeEnv({ branch: borrowBranch(), observerConcurrency: 4, fireInitialEvent: false });
+		env.event();
+		// Both units dispatched in the SAME event — no waiting on each other.
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+
+		// Unit k: own entries + the visibly labelled borrow of the next unit's assessment.
+		const chunkK = chunkTextOf(0);
+		expect(chunkK).toContain("turn u1");
+		expect(chunkK).toContain("result 1");
+		expect(chunkK).toContain("[Borrowed from next unit — assistant assessment @ ");
+		expect(chunkK).toContain("[thinking: the result checked out; the flag was set]");
+		// The borrow is a LABELLED view of k+1, not k+1's payload: no other k+1 content leaks.
+		expect(chunkK).not.toContain("turn u2");
+		expect(chunkK).not.toContain("result 2");
+
+		// Unit k+1: its own entries only, no borrow (there is no k+2).
+		const chunkK1 = chunkTextOf(1);
+		expect(chunkK1).toContain("turn u2");
+		expect(chunkK1).toContain("[thinking: the result checked out; the flag was set]");
+		expect(chunkK1).not.toContain("Borrowed from next unit");
+		expect(chunkK1).not.toContain("turn u1");
+		expect(chunkK1).not.toContain("result 1");
+
+		// Borrows never commit: settle both and check the durable writes are per-unit only.
+		env.resultQueue = [{ observations: [] }, { observations: [] }];
+		await env.settle();
+		const pendings = env.appended.filter((a) => a.customType === "om.observations.pending");
+		expect(pendings.map((p) => (p.data as { coversUpToId: string }).coversUpToId).sort()).toEqual(["t1", "t2"]);
+	});
+
+	it("a re-dispatch against the SAME branch snapshot is byte-identical, borrow included", async () => {
+		const branch = borrowBranch();
+		const env = makeEnv({ branch, observerConcurrency: 4, fireInitialEvent: false });
+		env.event();
+		const first = chunkTextOf(0);
+
+		env.resultQueue = [{ observations: [] }, { observations: [] }];
+		await env.settle();
+		env.event(); // both units retry against the unchanged branch
+		expect(chunkTextOf(0)).toBe(first);
+	});
+});
+
 describe("engagement floor (unchanged semantics)", () => {
 	it("no dispatch below the floor; dispatches at/after it", async () => {
 		const below = makeEnv({ branch: unitBranch(2), observeFromTokens: 100_000, fireInitialEvent: false });
