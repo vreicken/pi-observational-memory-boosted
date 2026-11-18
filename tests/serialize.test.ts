@@ -468,13 +468,14 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		expect(text).not.toContain("the withheld assessment's text");
 	});
 
-	it("redacted thinking borrows nothing", () => {
+	it("a redacted thinking block is borrowed AS-IS (owner decision 2026-11-18)", () => {
 		// pi represents a safety-redacted thinking block as a NON-EMPTY thinking block
 		// ({type:"thinking", thinking:"[Reasoning redacted]", redacted:true, thinkingSignature}):
-		// pi-ai dist/api/anthropic-messages.js, the `redacted_thinking` stream block. AC 5 lists
-		// redacted thinking next to empty thinking as a no-borrow condition, so the placeholder
-		// must not be borrowed as if it were the master's assessment — and an all-redacted entry
-		// must not fall back to its text either.
+		// pi-ai dist/api/anthropic-messages.js, the `redacted_thinking` stream block. AC 5 no
+		// longer carves redacted out: the block recorded that the master reasoned, so it is
+		// borrowed unchanged. This pin exists because the opposite reading (skip redacted, as
+		// the initial implementation's comment claimed, without checking `redacted`) was a
+		// plausible fix; the owner chose fidelity over dropping the block.
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
 			stubResult("t0", "out"),
@@ -488,8 +489,8 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		];
 		const [unit0, unit1] = partitionBranch(branch as never);
 		const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
-		expect(text).not.toContain("Borrowed");
-		expect(text).not.toContain("Reasoning redacted");
+		expect(text).toContain("[Borrowed from next unit — assistant assessment @ ");
+		expect(text).toContain("[thinking: [Reasoning redacted]]");
 	});
 
 	it("a borrow borrows nothing when the next unit's first assistant entry is empty", () => {
