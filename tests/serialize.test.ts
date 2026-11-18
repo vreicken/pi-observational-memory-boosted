@@ -186,7 +186,7 @@ describe("UTC timestamp rendering — chunk labels and run headers (task 0fcf046
 // ---------------------------------------------------------------------------
 
 /** A tool-result entry with the fields the renderer reads (toolName, isError, content). */
-function stubResult(
+function observedToolResult(
 	id: string,
 	text: string,
 	opts: { toolName?: string; isError?: boolean; content?: unknown; timestamp?: string } = {},
@@ -218,25 +218,30 @@ describe("tool results carry no body — label + outcome only (task e7301ed3 AC 
 	// body of any size, type or provenance is rendered — there is no head, no tail, no
 	// truncation marker, and no placeholder to keep an image-only result from looking empty.
 	// Nothing may class results by tool name, size or content kind.
-	it("every tool result renders exactly its label and outcome, whatever its body", () => {
-		const cases: Array<{ what: string; content: unknown }> = [
+	it("every tool result renders exactly its label and outcome, whatever its body or tool name", () => {
+		const bodies: Array<{ what: string; content: unknown }> = [
 			{ what: "one char", content: [{ type: "text", text: "x" }] },
 			{ what: "50k of text", content: [{ type: "text", text: "x".repeat(50_000) }] },
 			{ what: "image only", content: [{ type: "image", data: "…", mimeType: "image/png" }] },
 			{ what: "mixed text and image", content: [{ type: "text", text: "screenshot follows" }, { type: "image", data: "…" }] },
 			{ what: "legacy string content", content: "plain legacy string" },
+			{ what: "absent content", content: null },
 		];
-		for (const { what, content } of cases) {
-			const entry = stubResult("t1", "", { content });
-			expect(serializeBranchEntries([entry]), what).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
+		// Size, content kind and the tool's identity are all irrelevant: a built-in, bash and an
+		// unknown/extension tool (the kind that bypasses pi's 50 KB cap) render the same line.
+		for (const toolName of ["read", "bash", "fetch_url_firecrawl", "some_extension_tool"]) {
+			for (const { what, content } of bodies) {
+				const entry = observedToolResult("t1", "", { content, toolName });
+				expect(serializeBranchEntries([entry]), `${toolName}: ${what}`).toBe(`[Tool result for ${toolName} @ ????-??-?? ??:??] (ok)`);
+			}
 		}
 	});
 
 	it("the outcome comes from isError: true renders (error), undefined and false render (ok)", () => {
 		const text = "x";
-		expect(serializeBranchEntries([stubResult("t1", text, { isError: true })])).toBe("[Tool result for bash @ ????-??-?? ??:??] (error)");
-		expect(serializeBranchEntries([stubResult("t2", text)])).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
-		expect(serializeBranchEntries([stubResult("t3", text, { isError: false })])).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
+		expect(serializeBranchEntries([observedToolResult("t1", text, { isError: true })])).toBe("[Tool result for bash @ ????-??-?? ??:??] (error)");
+		expect(serializeBranchEntries([observedToolResult("t2", text)])).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
+		expect(serializeBranchEntries([observedToolResult("t3", text, { isError: false })])).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
 	});
 });
 
@@ -245,7 +250,7 @@ describe("tool results carry no body — call record stays verbatim (task e7301e
 		const unit = [
 			rawMessage("u1", "read the file", { message: { role: "user", content: [{ type: "text", text: "read the file" }] } } as never),
 			assistant("a1", { toolName: "read", args: { path: "src/auth.ts" } }),
-			stubResult("t1", "x".repeat(7)),
+			observedToolResult("t1", "x".repeat(7)),
 		];
 		const { text } = serializeSourceAddressedBranchEntries(unit);
 		expect(text).toContain('[read({"path":"src/auth.ts"})]');
@@ -260,7 +265,7 @@ describe("lookahead borrow — the intervening-user-message shape", () => {
 	function shapeA() {
 		const branch = [
 			assistant("a0", { text: "running the check", toolName: "bash", args: { cmd: "vitest" } }),
-			stubResult("t0", "all tests pass"),
+			observedToolResult("t0", "all tests pass"),
 			rawMessage("u1", "thanks — now the docs?", { message: { role: "user", content: [{ type: "text", text: "thanks — now the docs?" }] } } as never),
 			assistant("a1", { thinking: "the tests passed, so the login handler works; next docs", text: "moving to the docs" }),
 		];
@@ -277,7 +282,7 @@ describe("lookahead borrow — the intervening-user-message shape", () => {
 	it("borrows the text blocks when the assistant entry carries no thinking", () => {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
+			observedToolResult("t0", "out"),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", { text: "the command output was clean" }),
 		];
@@ -291,7 +296,7 @@ describe("lookahead borrow — the intervening-user-message shape", () => {
 	it("the borrowed block carries the ASSESSMENT's own UTC timestamp", () => {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
+			observedToolResult("t0", "out"),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", { thinking: "looks good", timestamp: "2026-06-25T14:30:00.000Z" }),
 		];
@@ -305,7 +310,7 @@ describe("lookahead borrow — the branch_summary shape", () => {
 	it("borrows across a branch_summary boundary too", () => {
 		const branch = [
 			assistant("a0", { toolName: "grep", args: {} }),
-			stubResult("t0", "match at line 42"),
+			observedToolResult("t0", "match at line 42"),
 			branchSummary("s1", "prior branch summarized"),
 			assistant("a1", { thinking: "the grep hit confirms the symbol lives in the ledger module" }),
 		];
@@ -321,7 +326,7 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 	function unitEndingOnResult(opts: { nextUnit?: ReturnType<typeof rawMessage>[] } = {}) {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
+			observedToolResult("t0", "out"),
 			...(opts.nextUnit ?? []),
 		];
 		const units = partitionBranch(branch as never);
@@ -348,7 +353,7 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		const branch = [
 			rawMessage("u1", "do it", { message: { role: "user", content: [{ type: "text", text: "do it" }] } } as never),
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
+			observedToolResult("t0", "out"),
 			assistant("a1", { thinking: "the interpretation lives in the SAME unit" }),
 			rawMessage("u2", "next turn", { message: { role: "user", content: [{ type: "text", text: "next turn" }] } } as never),
 			assistant("a2", { thinking: "unrelated later assessment" }),
@@ -365,7 +370,7 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		for (const blank of ["", "   ", "\n\t"]) {
 			const branch = [
 				assistant("a0", { toolName: "bash", args: {} }),
-				stubResult("t0", "out"),
+				observedToolResult("t0", "out"),
 				rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 				assistant("a1", { thinking: blank, text: "the withheld assessment's text" }),
 			];
@@ -384,7 +389,7 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		for (const thinking of ["the build failed at src/auth.ts:47", "[Reasoning redacted]"]) {
 			const branch = [
 				assistant("a0", { toolName: "bash", args: {} }),
-				stubResult("t0", "out"),
+				observedToolResult("t0", "out"),
 				rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 				rawMessage("a1", "", {
 					message: {
@@ -403,7 +408,7 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 	it("a borrow borrows nothing when the next unit's first assistant entry is empty", () => {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
+			observedToolResult("t0", "out"),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", {}),
 		];
@@ -417,7 +422,7 @@ describe("lookahead borrow — bookkeeping hygiene (task e7301ed3 AC 5/6/7)", ()
 	it("borrows do not join sourceEntryIds: the payload's ids stay the unit's own", () => {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
+			observedToolResult("t0", "out"),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", { thinking: "later assessment" }),
 		];
@@ -436,7 +441,7 @@ describe("lookahead borrow — bookkeeping hygiene (task e7301ed3 AC 5/6/7)", ()
 		};
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "q".repeat(2_000)),
+			observedToolResult("t0", "q".repeat(2_000)),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", { thinking: "assessment" }),
 		];
@@ -451,7 +456,7 @@ describe("lookahead borrow — bookkeeping hygiene (task e7301ed3 AC 5/6/7)", ()
 	it("determinism: rendering the same unit against the same snapshot is byte-identical", () => {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "e".repeat(2_000)),
+			observedToolResult("t0", "e".repeat(2_000)),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", { thinking: "assessment" }),
 		];
@@ -473,7 +478,7 @@ describe("second-reader composition — the master's assessment survives, the ra
 				toolName: "fetch_url_firecrawl",
 				args: { url: "https://example.com/filing" },
 			}),
-			stubResult("t1", "x".repeat(1_500_000), { toolName: "fetch_url_firecrawl" }),
+			observedToolResult("t1", "x".repeat(1_500_000), { toolName: "fetch_url_firecrawl" }),
 		];
 		const { text } = serializeSourceAddressedBranchEntries(unit);
 		// The assessment is present verbatim…
@@ -481,6 +486,109 @@ describe("second-reader composition — the master's assessment survives, the ra
 		// …the call record is the re-derivation pointer…
 		expect(text).toContain('[fetch_url_firecrawl({"url":"https://example.com/filing"})]');
 		// …and the megabyte raw body does not ride along with it.
+		expect(text).not.toContain("xxxx");
 		expect(text.length).toBeLessThan(1_500_000);
+	});
+});
+
+// -- Defensive entry shapes (adjacent gap closed by qa, task e7301ed3) ----------------------
+
+describe("defensive entry shapes — payload assembly never throws and never emits a bare block", () => {
+	// Payload assembly runs before spawn, inside the trigger: an exception here loses the whole
+	// unit, and a block that renders as an empty string would become a label with nothing under
+	// it. These are the shapes a real branch can carry (a malformed timestamp, a message whose
+	// content is not the array pi expects, a null block, an id-less entry) and none of them was
+	// exercised before.
+
+	it("an unparsable timestamp renders the unknown stamp instead of throwing", () => {
+		const entry = rawMessage("t1", "", {
+			message: { role: "toolResult", toolName: "bash", content: [], isError: true, timestamp: "not-a-date" } as never,
+		});
+		expect(serializeBranchEntries([entry])).toBe("[Tool result for bash @ ????-??-?? ??:??] (error)");
+	});
+
+	it("an assistant entry with no renderable content is skipped, not rendered as a bare label", () => {
+		const emptyString = rawMessage("a1", "", { message: { role: "assistant", content: "" } as never });
+		const emptyArray = rawMessage("a2", "", { message: { role: "assistant", content: [] } as never });
+		expect(serializeBranchEntries([emptyString, emptyArray])).toBe("");
+	});
+
+	it("content that is not the expected array renders the placeholder instead of throwing", () => {
+		const numeric = rawMessage("a1", "", { message: { role: "assistant", content: 42 } as never });
+		expect(serializeBranchEntries([numeric])).toBe("[Assistant @ ????-??-?? ??:??]: [non-text content omitted]");
+	});
+
+	it("a null block and a nameless tool call are placeholders while a named call record survives", () => {
+		const mixed = rawMessage("a1", "", {
+			message: {
+				role: "assistant",
+				content: [null, { type: "toolCall", name: 42, arguments: {} }, { type: "toolCall", name: "read", arguments: { path: "a.ts" } }],
+			} as never,
+		});
+		const rendered = serializeBranchEntries([mixed]);
+		expect(rendered.match(/\[non-text content omitted\]/g)).toHaveLength(2);
+		expect(rendered).toContain('[read({"path":"a.ts"})]');
+
+		// A tool call with no arguments object at all is still a call record: `{}`, not a throw.
+		const noArgs = rawMessage("a2", "", {
+			message: { role: "assistant", content: [{ type: "toolCall", name: "bash" }] } as never,
+		});
+		expect(serializeBranchEntries([noArgs])).toBe("[Assistant @ ????-??-?? ??:??]: [bash({})]");
+	});
+
+	it("the verbatim tier's text extraction survives null, non-array and absent content", () => {
+		const toolResult = (content: unknown) =>
+			rawMessage("t1", "", { message: { role: "toolResult", toolName: "bash", content } as never });
+		expect(sourceEntryPlainText(toolResult(null))).toBe("");
+		expect(sourceEntryPlainText(toolResult(42))).toBe("");
+		expect(sourceEntryPlainText(toolResult("plain text"))).toBe("plain text");
+	});
+
+	it("a custom message's string and unusable content both render without throwing", () => {
+		expect(sourceEntryPlainText({ type: "custom_message", content: "custom text" })).toBe("custom text");
+		expect(sourceEntryPlainText({ type: "custom_message", content: 42 })).toBe("");
+		expect(serializeBranchEntries([{ type: "custom_message", customType: "hook", content: 42 }])).toBe(
+			"[Custom (hook) @ ????-??-?? ??:??]: ",
+		);
+	});
+
+	it("a branch summary whose summary is not a string contributes nothing", () => {
+		expect(serializeBranchEntries([{ type: "branch_summary", summary: 42 }])).toBe("");
+		expect(sourceEntryPlainText({ type: "branch_summary", summary: 42 })).toBe("");
+	});
+
+	it("source-addressed serialization skips what it cannot address or render", () => {
+		const { text, sourceEntryIds } = serializeSourceAddressedBranchEntries([
+			// Renderable, but no id to address it by.
+			{ type: "custom_message", customType: "hook", content: "addressed by nobody" },
+			// Addressed, but renders empty.
+			{ type: "message", id: "a1", message: { role: "assistant", content: [] } as never },
+			// Addressed, but not a source kind.
+			{ type: "settings_snapshot", id: "z1" },
+			// The two source kinds that are neither a plain message nor a tool result.
+			{ type: "custom_message", id: "c1", customType: "hook", content: "custom line" },
+			{ type: "branch_summary", id: "b1", summary: "summarised away" },
+			{ type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "user line" }] } as never },
+		]);
+		expect(sourceEntryIds).toEqual(["c1", "b1", "u1"]);
+		expect(text).toContain("custom line");
+		expect(text).toContain("summarised away");
+		expect(text).toContain("user line");
+		expect(text).not.toContain("addressed by nobody");
+		expect(text).not.toContain("z1");
+	});
+
+	it("the borrow skips a next-unit assistant entry whose content is a string or not an array", () => {
+		const branchFor = (content: unknown) => [
+			assistant("a0", { toolName: "bash", args: {} }),
+			observedToolResult("t0", "out"),
+			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } as never }),
+			rawMessage("a1", "", { message: { role: "assistant", content } as never }),
+		];
+		for (const content of ["plain string content", 42]) {
+			const [unit0, unit1] = partitionBranch(branchFor(content) as never);
+			const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
+			expect(text).not.toContain("Borrowed");
+		}
 	});
 });
