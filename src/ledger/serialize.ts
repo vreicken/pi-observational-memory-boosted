@@ -285,10 +285,12 @@ function messageRoleOf(entry: RenderableEntry): string | undefined {
  * purely from the branch snapshot; borrows write no markers and no flags).
  *
  * What is borrowed: the first assistant entry's non-empty thinking blocks — or its text
- * blocks when it carries no thinking at all. Thinking that is present but empty/redacted
+ * blocks when it carries no thinking at all. A thinking block that is present but empty
  * borrows nothing (no text fallback): an assessment the master deliberately withheld is not
- * ours to substitute. Duplicate observations from a shared borrowed think are acceptable —
- * fold and consolidation handle them.
+ * ours to substitute. A REDACTED block is non-empty — pi stores it as
+ * `thinking: "[Reasoning redacted]"` — and is borrowed unchanged: it records that the master
+ * reasoned. Duplicate observations from a shared borrowed think are acceptable — fold and
+ * consolidation handle them.
  *
  * Returns undefined whenever nothing qualifies: no next unit, no assistant entry in it, no
  * trailing uninterpreted tool result, or nothing borrowable in the assistant entry.
@@ -321,8 +323,9 @@ function borrowedAssessment(entries: RenderableEntry[], nextUnitEntries?: Render
 	if (thinking.length > 0) {
 		borrowed = thinking.map((b) => `[thinking: ${b.thinking as string}]`);
 	} else {
-		// No thinking at all → the text is the assessment. Thinking present but empty/redacted
-		// falls through the filter with hasThinking true → borrows nothing.
+		// No thinking at all → the text is the assessment. A thinking block that is present but
+		// empty falls through the filter with hasThinking true → borrows nothing (no text
+		// fallback).
 		const hasThinking = blocks.some((b) => b?.type === "thinking");
 		if (hasThinking) return undefined;
 		borrowed = blocks

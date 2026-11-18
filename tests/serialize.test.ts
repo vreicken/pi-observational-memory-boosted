@@ -468,14 +468,10 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		expect(text).not.toContain("the withheld assessment's text");
 	});
 
-	it("a redacted thinking block is borrowed AS-IS (owner decision 2026-11-18)", () => {
-		// pi represents a safety-redacted thinking block as a NON-EMPTY thinking block
-		// ({type:"thinking", thinking:"[Reasoning redacted]", redacted:true, thinkingSignature}):
-		// pi-ai dist/api/anthropic-messages.js, the `redacted_thinking` stream block. AC 5 no
-		// longer carves redacted out: the block recorded that the master reasoned, so it is
-		// borrowed unchanged. This pin exists because the opposite reading (skip redacted, as
-		// the initial implementation's comment claimed, without checking `redacted`) was a
-		// plausible fix; the owner chose fidelity over dropping the block.
+	it("a redacted thinking block is borrowed as-is", () => {
+		// pi renders a safety-redacted block as a NON-EMPTY thinking block —
+		// { thinking: "[Reasoning redacted]", thinkingSignature, redacted: true } — so it is
+		// borrowed like any other thinking block (pi-ai dist/api/anthropic-messages.js:528-534).
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
 			stubResult("t0", "out"),
