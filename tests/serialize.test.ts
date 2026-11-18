@@ -455,38 +455,45 @@ describe("lookahead borrow — no-borrow conditions (task e7301ed3 AC 5)", () =>
 		expect(text).not.toContain("Borrowed");
 	});
 
-	it("empty thinking borrows nothing (no text fallback)", () => {
-		const branch = [
-			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
-			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
-			assistant("a1", { thinking: "", text: "the withheld assessment's text" }),
-		];
-		const [unit0, unit1] = partitionBranch(branch as never);
-		const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
-		expect(text).not.toContain("Borrowed");
-		expect(text).not.toContain("the withheld assessment's text");
+	it("blank thinking borrows nothing (no text fallback)", () => {
+		// The rule is "is the thinking text blank?", so every way of being blank behaves the
+		// same: an empty string, whitespace only, or a block whose text an extension blanked.
+		for (const blank of ["", "   ", "\n\t"]) {
+			const branch = [
+				assistant("a0", { toolName: "bash", args: {} }),
+				stubResult("t0", "out"),
+				rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
+				assistant("a1", { thinking: blank, text: "the withheld assessment's text" }),
+			];
+			const [unit0, unit1] = partitionBranch(branch as never);
+			const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
+			expect(text).not.toContain("Borrowed");
+			expect(text).not.toContain("the withheld assessment's text");
+		}
 	});
 
-	it("a redacted thinking block is borrowed as-is", () => {
-		// pi renders a safety-redacted block as a NON-EMPTY thinking block —
-		// { thinking: "[Reasoning redacted]", thinkingSignature, redacted: true } — so it is
-		// borrowed like any other thinking block (pi-ai dist/api/anthropic-messages.js:528-534).
-		const branch = [
-			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "out"),
-			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
-			rawMessage("a1", "", {
-				message: {
-					role: "assistant",
-					content: [{ type: "thinking", thinking: "[Reasoning redacted]", redacted: true, thinkingSignature: "opaque-payload" }],
-				},
-			} as never),
-		];
-		const [unit0, unit1] = partitionBranch(branch as never);
-		const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
-		expect(text).toContain("[Borrowed from next unit — assistant assessment @ ");
-		expect(text).toContain("[thinking: [Reasoning redacted]]");
+	it("non-blank thinking text is borrowed verbatim, whatever it says", () => {
+		// The borrow is the text, not a judgement about the text: it is copied as it stands even
+		// when the text is a placeholder someone else substituted (a provider's redaction, an
+		// extension rewriting or restoring blocks), and unknown extra fields on the block are
+		// irrelevant. No branch here may depend on where the string came from.
+		for (const thinking of ["the build failed at src/auth.ts:47", "[Reasoning redacted]"]) {
+			const branch = [
+				assistant("a0", { toolName: "bash", args: {} }),
+				stubResult("t0", "out"),
+				rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
+				rawMessage("a1", "", {
+					message: {
+						role: "assistant",
+						content: [{ type: "thinking", thinking, someThirdPartyField: "irrelevant" }],
+					},
+				} as never),
+			];
+			const [unit0, unit1] = partitionBranch(branch as never);
+			const { text } = serializeSourceAddressedBranchEntries(unit0.entries, { nextUnitEntries: unit1.entries });
+			expect(text).toContain("[Borrowed from next unit — assistant assessment @ ");
+			expect(text).toContain(`[thinking: ${thinking}]`);
+		}
 	});
 
 	it("a borrow borrows nothing when the next unit's first assistant entry is empty", () => {
