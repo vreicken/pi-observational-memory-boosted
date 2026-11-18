@@ -181,11 +181,11 @@ describe("UTC timestamp rendering — chunk labels and run headers (task 0fcf046
 });
 
 // ---------------------------------------------------------------------------
-// Task e7301ed3 — uniform tool-result stubs in the observer payload,
-// lookahead borrow, second-reader composition.
+// Task e7301ed3 — tool results label + outcome only in the observer payload
+// (owner decision 2026-11-18), lookahead borrow, second-reader composition.
 // ---------------------------------------------------------------------------
 
-/** A tool-result entry with the fields the stub renderer reads (toolName, isError, content). */
+/** A tool-result entry with the fields the renderer reads (toolName, isError, content). */
 function stubResult(
 	id: string,
 	text: string,

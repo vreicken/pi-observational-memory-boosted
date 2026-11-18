@@ -239,18 +239,18 @@ describe("/om:retry-obs — the slice is the unit's own entries (AC 4/AC 10)", (
 
 		expect(spawnWorker).toHaveBeenCalledTimes(2);
 		// Region 1 = unit 5 alone: opener + result, nothing from t-4, t-6, t-7, t-8.
-		expect(stdinOf(0)).toContain("result 5");
-		expect(stdinOf(0)).not.toContain("result 4");
-		expect(stdinOf(0)).not.toContain("result 6");
-		expect(stdinOf(0)).not.toContain("result 7");
-		expect(stdinOf(0)).not.toContain("result 8");
+		expect(stdinOf(0)).toContain("[Source entry id: t-5]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-4]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-6]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-7]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-8]");
 		// Region 2 = unit 7 alone.
-		expect(stdinOf(1)).toContain("result 7");
-		expect(stdinOf(1)).not.toContain("result 6");
-		expect(stdinOf(1)).not.toContain("result 8");
+		expect(stdinOf(1)).toContain("[Source entry id: t-7]");
+		expect(stdinOf(1)).not.toContain("[Source entry id: t-6]");
+		expect(stdinOf(1)).not.toContain("[Source entry id: t-8]");
 		// Chunk text rides the piped stdin payload, never argv (a29adc56).
 		const argvOf = (call: number) => (vi.mocked(spawnWorker).mock.calls[call][0] as { argv: string[] }).argv;
-		expect(argvOf(0).join(" ")).not.toContain("result 5");
+		expect(argvOf(0).join(" ")).not.toContain("[Source entry id: t-5]");
 	});
 
 	it("is byte-identical to the auto-hunter's payload for the same unit (canonical derivation)", async () => {
@@ -278,8 +278,8 @@ describe("/om:retry-obs — latest-attempt selection, repeated markers, stale id
 		await env.runtime.whenObserversIdle();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(1);
-		expect(stdinOf(0)).toContain("result 1");
-		expect(stdinOf(0)).not.toContain("result 2");
+		expect(stdinOf(0)).toContain("[Source entry id: t-1]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-2]");
 	});
 
 	it("the LATEST marker decides eligibility, in both directions", async () => {
@@ -295,7 +295,7 @@ describe("/om:retry-obs — latest-attempt selection, repeated markers, stale id
 		const retried = makeEnv({ branch: emptyThenFailedBranch() });
 		await retried.runtime.whenObserversIdle();
 		expect(spawnWorker).toHaveBeenCalledTimes(1);
-		expect(stdinOf(0)).toContain("result 1");
+		expect(stdinOf(0)).toContain("[Source entry id: t-1]");
 	});
 
 	it("skips a pending whose covers id is not a canonical unit end (stale/foreign marker)", async () => {
@@ -347,10 +347,10 @@ describe("/om:retry-obs — empty units (owner decision 1)", () => {
 		await env.runtime.whenObserversIdle();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(2);
-		expect(stdinOf(0)).toContain("result 1");
-		expect(stdinOf(1)).toContain("result 3");
+		expect(stdinOf(0)).toContain("[Source entry id: t-1]");
+		expect(stdinOf(1)).toContain("[Source entry id: t-3]");
 		for (const call of vi.mocked(spawnWorker).mock.calls) {
-			expect(String((call[0] as { stdin: string }).stdin)).not.toContain("result 2");
+			expect(String((call[0] as { stdin: string }).stdin)).not.toContain("[Source entry id: t-2]");
 		}
 	});
 
@@ -362,9 +362,9 @@ describe("/om:retry-obs — empty units (owner decision 1)", () => {
 		await env.runtime.whenObserversIdle();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(3);
-		expect(stdinOf(0)).toContain("result 1");
-		expect(stdinOf(1)).toContain("result 2");
-		expect(stdinOf(2)).toContain("result 3");
+		expect(stdinOf(0)).toContain("[Source entry id: t-1]");
+		expect(stdinOf(1)).toContain("[Source entry id: t-2]");
+		expect(stdinOf(2)).toContain("[Source entry id: t-3]");
 	});
 });
 
@@ -377,9 +377,9 @@ describe("/om:retry-obs — targeting arg (owner decision 3)", () => {
 		await env.runtime.whenObserversIdle();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(1);
-		expect(stdinOf(0)).toContain("result 7");
-		expect(stdinOf(0)).not.toContain("result 5");
-		expect(stdinOf(0)).not.toContain("result 6");
+		expect(stdinOf(0)).toContain("[Source entry id: t-7]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-5]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-6]");
 	});
 
 	it("composes the flag with the arg: --include-empty widens eligibility, the arg narrows targets", async () => {
@@ -390,9 +390,9 @@ describe("/om:retry-obs — targeting arg (owner decision 3)", () => {
 		await env.runtime.whenObserversIdle();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(1);
-		expect(stdinOf(0)).toContain("result 2");
-		expect(stdinOf(0)).not.toContain("result 1");
-		expect(stdinOf(0)).not.toContain("result 3");
+		expect(stdinOf(0)).toContain("[Source entry id: t-2]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-1]");
+		expect(stdinOf(0)).not.toContain("[Source entry id: t-3]");
 	});
 
 	it("parses `--include-empty` through the command handler, alone and composed with a target id", async () => {
@@ -421,7 +421,7 @@ describe("/om:retry-obs — targeting arg (owner decision 3)", () => {
 		await handler("t-2 --include-empty", ctxLike);
 		await runtime.whenObserversIdle();
 		expect(spawnWorker).toHaveBeenCalledTimes(1);
-		expect(stdinOf(0)).toContain("result 2");
+		expect(stdinOf(0)).toContain("[Source entry id: t-2]");
 	});
 
 	it("an unknown/unresolvable id notifies and dispatches nothing", async () => {
