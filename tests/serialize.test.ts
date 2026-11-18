@@ -2,9 +2,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
 	MAX_RECORD_CONTENT_CHARS,
-	OBSERVER_STUB_HEAD_CHARS,
-	OBSERVER_STUB_TAIL_CHARS,
-	OBSERVER_STUB_THRESHOLD_CHARS,
 	nowTimestamp,
 	serializeBranchEntries,
 	serializeSourceAddressedBranchEntries,
@@ -215,136 +212,43 @@ function assistant(id: string, opts: { thinking?: string; text?: string; toolNam
 	});
 }
 
-/** The body of a serialized tool-result line, after its label and optional status. */
-function toolResultBodyOf(line: string): string {
-	const match = line.match(/\] (?:\(ok\)|\(error\))?: (.*)$/s) ?? line.match(/\]: (.*)$/s);
-	if (!match) throw new Error(`not a tool-result line: ${line.slice(0, 120)}`);
-	return match[1];
-}
-
-describe("tool-result stub — threshold mechanics (task e7301ed3 AC 2)", () => {
-	it("a result at the threshold−1 renders byte-identically to today (no stub, no status)", () => {
-		const size = OBSERVER_STUB_THRESHOLD_CHARS - 1;
-		const text = "x".repeat(size);
-		const entry = stubResult("t1", text);
-		expect(serializeBranchEntries([entry])).toBe(`[Tool result for bash @ ????-??-?? ??:??]: ${text}`);
-	});
-
-	it("a result AT the threshold renders byte-identically (≤ threshold is verbatim)", () => {
-		const text = "x".repeat(OBSERVER_STUB_THRESHOLD_CHARS);
-		const entry = stubResult("t1", text);
-		const rendered = serializeBranchEntries([entry]);
-		expect(rendered).toBe(`[Tool result for bash @ ????-??-?? ??:??]: ${text}`);
-		expect(rendered.length).toBe(`[Tool result for bash @ ????-??-?? ??:??]: `.length + OBSERVER_STUB_THRESHOLD_CHARS);
-	});
-
-	it("a result at threshold+1 is stubbed: intact label, ok status, head, marker with the correct N, tail", () => {
-		const text = "x".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 1);
-		const entry = stubResult("t1", text);
-		const rendered = serializeBranchEntries([entry]);
-		expect(rendered).toMatch(/^\[Tool result for bash @ \?\?\?\?-\?\?-\?\? \?\?:\?\?\] \(ok\): /);
-		expect(rendered).toContain(` … [truncated 51 chars] … `);
-		// Head = the first HEAD chars, tail = the last TAIL chars, in order, exactly once.
-		const body = toolResultBodyOf(rendered);
-		expect(body.startsWith("x".repeat(OBSERVER_STUB_HEAD_CHARS))).toBe(true);
-		expect(body.endsWith("x".repeat(OBSERVER_STUB_TAIL_CHARS))).toBe(true);
-		expect(rendered.match(/truncated/g)).toHaveLength(1);
-		// A stub is never larger than its original body.
-		expect(body.length).toBeLessThan(text.length);
-	});
-
-	it("the status comes from isError: error results render (error), undefined isError renders ok", () => {
-		const text = "x".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 10);
-		const error = serializeBranchEntries([stubResult("t1", text, { isError: true })]);
-		expect(error).toContain("] (error): ");
-		const defaulted = serializeBranchEntries([stubResult("t2", text)]);
-		expect(defaulted).toContain("] (ok): ");
-		const ok = serializeBranchEntries([stubResult("t3", text, { isError: false })]);
-		expect(ok).toContain("] (ok): ");
-	});
-
-	it("the stub is never longer than its original at threshold−1, threshold and threshold+1", () => {
-		for (const size of [OBSERVER_STUB_THRESHOLD_CHARS - 1, OBSERVER_STUB_THRESHOLD_CHARS, OBSERVER_STUB_THRESHOLD_CHARS + 1]) {
-			const text = "x".repeat(size);
-			const rendered = serializeBranchEntries([stubResult("t1", text)]);
-			const body = toolResultBodyOf(rendered);
-			// Under the threshold the body IS the original; at +1 the stub is strictly smaller.
-			expect(body.length).toBeLessThanOrEqual(text.length);
+describe("tool results carry no body — label + outcome only (task e7301ed3 AC 2/3/11, owner decision 2026-11-18)", () => {
+	// The observer is the second reader: it records the call and its outcome, and the master's
+	// own assessment. The result's output text is not part of what it is entitled to see, so no
+	// body of any size, type or provenance is rendered — there is no head, no tail, no
+	// truncation marker, and no placeholder to keep an image-only result from looking empty.
+	// Nothing may class results by tool name, size or content kind.
+	it("every tool result renders exactly its label and outcome, whatever its body", () => {
+		const cases: Array<{ what: string; content: unknown }> = [
+			{ what: "one char", content: [{ type: "text", text: "x" }] },
+			{ what: "50k of text", content: [{ type: "text", text: "x".repeat(50_000) }] },
+			{ what: "image only", content: [{ type: "image", data: "…", mimeType: "image/png" }] },
+			{ what: "mixed text and image", content: [{ type: "text", text: "screenshot follows" }, { type: "image", data: "…" }] },
+			{ what: "legacy string content", content: "plain legacy string" },
+		];
+		for (const { what, content } of cases) {
+			const entry = stubResult("t1", "", { content });
+			expect(serializeBranchEntries([entry]), what).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
 		}
 	});
 
-	it("legacy string content survives both the verbatim and the stub path", () => {
-		const entry = toolResultMessage("t1", "", { message: { role: "toolResult", toolName: "bash", content: "plain legacy string" } as never });
-		expect(serializeBranchEntries([entry])).toBe("[Tool result for bash @ ????-??-?? ??:??]: plain legacy string");
-
-		const big = toolResultMessage("t2", "", {
-			message: { role: "toolResult", toolName: "bash", content: "y".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 5) } as never,
-		});
-		const rendered = serializeBranchEntries([big]);
-		expect(rendered).toContain("] (ok): ");
-		expect(rendered).toContain(" … [truncated 55 chars] … ");
+	it("the outcome comes from isError: true renders (error), undefined and false render (ok)", () => {
+		const text = "x";
+		expect(serializeBranchEntries([stubResult("t1", text, { isError: true })])).toBe("[Tool result for bash @ ????-??-?? ??:??] (error)");
+		expect(serializeBranchEntries([stubResult("t2", text)])).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
+		expect(serializeBranchEntries([stubResult("t3", text, { isError: false })])).toBe("[Tool result for bash @ ????-??-?? ??:??] (ok)");
 	});
 });
 
-describe("tool-result stub — the uniform policy (task e7301ed3 AC 3)", () => {
-	it("the owner-fixed head/tail pair is exactly 2000/500 chars", () => {
-		// AC 3 names the defaults; without this pin a quiet constant drift would still pass
-		// every other stub test (they are all computed from the exported constants).
-		expect(OBSERVER_STUB_HEAD_CHARS).toBe(2000);
-		expect(OBSERVER_STUB_TAIL_CHARS).toBe(500);
-	});
-
-	it("a built-in tool, bash, and an unknown/extension tool stub identically apart from the label", () => {
-		const body = "z".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 100);
-		const bodies = ["read", "bash", "fetch_url_firecrawl"].map((toolName) => {
-			const rendered = serializeBranchEntries([stubResult("t1", body, { toolName })]);
-			expect(rendered).toMatch(new RegExp(`^\\[Tool result for ${toolName} @ `));
-			return toolResultBodyOf(rendered);
-		});
-		// One HEAD/TAIL constant pair, no tool-name lookup anywhere in the stub path: the
-		// bodies (head + marker + tail) are identical for every tool name.
-		expect(bodies[0]).toBe(bodies[1]);
-		expect(bodies[1]).toBe(bodies[2]);
-		expect(bodies[0]).toContain(" … [truncated 150 chars] … ");
-	});
-});
-
-describe("tool-result stub — call record stays verbatim (task e7301ed3 AC 4)", () => {
-	it("a stubbed result's payload still carries the verbatim [name(JSON args)] call record", () => {
+describe("tool results carry no body — call record stays verbatim (task e7301ed3 AC 4)", () => {
+	it("the [name(JSON args)] call record is the payload's only record of what the call was", () => {
 		const unit = [
 			rawMessage("u1", "read the file", { message: { role: "user", content: [{ type: "text", text: "read the file" }] } } as never),
 			assistant("a1", { toolName: "read", args: { path: "src/auth.ts" } }),
-			stubResult("t1", "x".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 7)),
+			stubResult("t1", "x".repeat(7)),
 		];
 		const { text } = serializeSourceAddressedBranchEntries(unit);
 		expect(text).toContain('[read({"path":"src/auth.ts"})]');
-		expect(text).toContain(" … [truncated 57 chars] … ");
-	});
-});
-
-describe("tool-result stub — non-text content placeholders (task e7301ed3 AC 11)", () => {
-	it("an image-only tool result renders its label plus the placeholder — never an empty body", () => {
-		const entry = stubResult("t1", "", { content: [{ type: "image", data: "…", mimeType: "image/png" }] });
-		const rendered = serializeBranchEntries([entry]);
-		expect(rendered).toBe("[Tool result for bash @ ????-??-?? ??:??]: [non-text content omitted]");
-	});
-
-	it("a mixed text+image result renders its text plus the placeholder", () => {
-		const entry = stubResult("t1", "", {
-			content: [{ type: "text", text: "screenshot follows" }, { type: "image", data: "…" }],
-		});
-		const rendered = serializeBranchEntries([entry]);
-		expect(rendered).toContain("screenshot follows");
-		expect(rendered).toContain("[non-text content omitted]");
-		expect(toolResultBodyOf(rendered)).toBe("screenshot follows\n[non-text content omitted]");
-	});
-
-	it("placeholder mass counts toward the stub threshold (oversized placeholders stub too)", () => {
-		// The rendered length is measured AFTER placeholder substitution.
-		const entry = stubResult("t1", "", { content: [{ type: "text", text: "y".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 3) }, { type: "image", data: "…" }] });
-		const rendered = serializeBranchEntries([entry]);
-		expect(rendered).toContain("] (ok): ");
-		expect(rendered).toContain(" … [truncated 80 chars] … ");
 	});
 });
 
@@ -522,33 +426,32 @@ describe("lookahead borrow — bookkeeping hygiene (task e7301ed3 AC 5/6/7)", ()
 		expect(sourceEntryIds).toEqual(["a0", "t0"]);
 	});
 
-	it("stubbing applies whether or not a borrow happens", () => {
-		const oversized = "q".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 20);
-		const withBorrow = [
+	it("the result's rendering does not depend on whether a borrow happened", () => {
+		// One unit with a next unit to borrow from, one without: the result line is identical.
+		// A borrow only adds the assessment block; it never changes how the result itself reads.
+		const resultLine = (text: string): string => {
+			const line = text.split("\n").find((candidate) => candidate.startsWith("[Tool result for bash @ "));
+			if (!line) throw new Error(`no tool-result line in: ${text.slice(0, 200)}`);
+			return line;
+		};
+		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", oversized),
+			stubResult("t0", "q".repeat(2_000)),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", { thinking: "assessment" }),
 		];
-		const units = partitionBranch(withBorrow as never);
+		const units = partitionBranch(branch as never);
 		const { text } = serializeSourceAddressedBranchEntries(units[0].entries, { nextUnitEntries: units[1].entries });
-		expect(text).toContain(" … [truncated 70 chars] … ");
+		const { text: bare } = serializeSourceAddressedBranchEntries(units[0].entries);
 		expect(text).toContain("Borrowed from next unit");
-
-		const withoutBorrow = [
-			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", oversized),
-		];
-		const alone = partitionBranch(withoutBorrow as never);
-		const { text: bare } = serializeSourceAddressedBranchEntries(alone[0].entries);
-		expect(bare).toContain(" … [truncated 70 chars] … ");
 		expect(bare).not.toContain("Borrowed");
+		expect(resultLine(text)).toBe(resultLine(bare));
 	});
 
 	it("determinism: rendering the same unit against the same snapshot is byte-identical", () => {
 		const branch = [
 			assistant("a0", { toolName: "bash", args: {} }),
-			stubResult("t0", "e".repeat(OBSERVER_STUB_THRESHOLD_CHARS + 2)),
+			stubResult("t0", "e".repeat(2_000)),
 			rawMessage("u1", "next", { message: { role: "user", content: [{ type: "text", text: "next" }] } } as never),
 			assistant("a1", { thinking: "assessment" }),
 		];
@@ -562,7 +465,7 @@ describe("lookahead borrow — bookkeeping hygiene (task e7301ed3 AC 5/6/7)", ()
 // -- Second-reader composition (task e7301ed3 AC 10) ----------------------------------------
 
 describe("second-reader composition — the master's assessment survives, the raw mass does not", () => {
-	it("a unit whose thinking extracted a fact from an oversized stubbed result keeps the fact verbatim while the result is stubbed", () => {
+	it("a unit whose thinking extracted a fact from an oversized result keeps the fact verbatim", () => {
 		const unit = [
 			assistant("a1", {
 				thinking: "The filing shows EPS $4.20 for the quarter — recording that.",
@@ -577,9 +480,7 @@ describe("second-reader composition — the master's assessment survives, the ra
 		expect(text).toContain("[thinking: The filing shows EPS $4.20 for the quarter — recording that.]");
 		// …the call record is the re-derivation pointer…
 		expect(text).toContain('[fetch_url_firecrawl({"url":"https://example.com/filing"})]');
-		// …and the megabyte raw body is a stub, not a memory burden.
-		expect(text).toContain("] (ok): ");
-		expect(text).toContain(" … [truncated 1497500 chars] … ");
+		// …and the megabyte raw body does not ride along with it.
 		expect(text.length).toBeLessThan(1_500_000);
 	});
 });
