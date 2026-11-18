@@ -57,28 +57,36 @@ describe("observer timestamp contract", () => {
 	});
 
 	/**
-	 * Master-anchored second reader (task e7301ed3 AC 8). The observer is a second reader, not
-	 * a first reader: the master's own reasoning/replies decide what mattered, raw tool output
-	 * the master never used is not promoted, an unassessed result records only call + outcome,
-	 * and a truncated result is a truncation — not an absence. The first-reader "ONLY
-	 * information … will be forgotten" framing is gone: it instructed capturing everything
-	 * in raw data.
+	 * Master-anchored second reader (task e7301ed3 AC 8, amended 2026-11-18). The observer is a
+	 * second reader, not a first reader: the master's own reasoning/replies decide what
+	 * mattered, an unassessed result records only call + outcome, and a tool result appears in
+	 * the chunk as a label plus an outcome with NO output text — never described, never read
+	 * as an empty result. The first-reader "ONLY information … will be forgotten" framing is
+	 * gone: it instructed capturing everything in raw data.
 	 */
 	describe("observer prompt — master-anchored second reader (task e7301ed3 AC 8)", () => {
 		it("(a) the assistant's own reasoning/replies decide what mattered", () => {
 			expect(OBSERVER_SYSTEM).toContain("The assistant's own reasoning and replies decide what mattered");
 		});
 
-		it("(b) details from raw tool output the assistant did not use are not recorded", () => {
-			expect(OBSERVER_SYSTEM).toContain("Do NOT record details from raw tool output that the assistant did not use");
+		it("(b) details from tool output the assistant did not use or mention are not recorded", () => {
+			expect(OBSERVER_SYSTEM).toContain("the assistant did NOT use, mention, or act on do not belong there");
+			expect(OBSERVER_SYSTEM).toContain("do not record them");
 		});
 
 		it("(c) with no assistant assessment, only the call and its outcome are recorded", () => {
 			expect(OBSERVER_SYSTEM).toContain("record only the call and its outcome (ok/error)");
 		});
 
-		it("(d) truncated results are truncations, not absences", () => {
-			expect(OBSERVER_SYSTEM).toContain("Truncated results are truncations, not absences");
+		it("(d) tool results are label + outcome only — the output is NOT included", () => {
+			expect(OBSERVER_SYSTEM).toContain("[Tool result for <name> @ ...] (ok|error)");
+			expect(OBSERVER_SYSTEM).toContain("Their output is NOT included");
+			expect(OBSERVER_SYSTEM).toContain("Never describe output that is not there");
+			expect(OBSERVER_SYSTEM).toContain("never treat its absence as an empty result");
+		});
+
+		it("no truncation-marker framing survives the stub's deletion", () => {
+			expect(OBSERVER_SYSTEM).not.toMatch(/truncat/i);
 		});
 
 		it("the first-reader 'capture everything' framing is removed", () => {
