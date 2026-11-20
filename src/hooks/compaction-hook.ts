@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { renderMemoryMap } from "../memory/index-render.js";
 import { listTopics, readJourney } from "../memory/paths.js";
 import type { Runtime } from "../runtime.js";
-import { sessionContextWindow } from "../config.js";
+import { resolveLimits, sessionContextWindow } from "../config.js";
 import {
 	buildCompactionProjection,
 	entryIndexById,
@@ -63,11 +63,12 @@ function firstKeptAfterBoundary(branch: Entry[], boundaryIndex: number): Entry |
  * ONLY `om.observations.recorded`/`dropped` custom entries, so an omitted source can neither
  * double-represent in the summary nor in `details` (which is a MemoryDetails blob only).
  * The raw-token tail estimates below count EVICTED (omitted) entries too, so measured tails
- * run LARGER than the model-visible tail — the snap can therefore cut deeper than the
- * visible geometry suggests. That direction is safe for eviction (deeper cuts fold MORE,
- * never less), but it means eviction must never target spans inside the measured tail: the
- * eviction policy's own verbatim-tail guard (src/ledger/eviction.ts) requires a span's
- * depth ≥ `tailTokens` with this same raw gauge.
+ * run LARGER than the model-visible tail — the snap can therefore cut deeper than the visible
+ * geometry suggests. That direction is safe for eviction (deeper cuts fold MORE, never less),
+ * but it means eviction must never target spans inside the measured tail: the eviction
+ * measured tail: the eviction policy's verbatim-tail guard (src/ledger/eviction.ts) requires
+ * a span's depth ≥ the RESOLVED tail (resolveLimits' `tail`, fed by the flush) with this
+ * same raw gauge.
  */
 export function snapCutoff(
 	branch: Entry[],
@@ -165,6 +166,13 @@ export type CompactionPreparationInputs = {
 	getBranch: () => Entry[];
 	/** pi's proposed `firstKeptEntryId` when the compaction originated from pi's own preparation. */
 	proposedFirstKeptEntryId?: string;
+	/**
+	 * The CURRENT session model's context window (the caller's `sessionContextWindow(ctx)`),
+	 * snapshot at the boundary event — the stateless pass-in pattern (resolveLimits' doc).
+	 * The verbatim-tail target resolves window-relatively from it; `undefined` (unknown
+	 * window) falls back to the configured `tailTokens` absolute.
+	 */
+	contextWindow?: number;
 	notify?: (message: string, level?: "info" | "warning" | "error") => void;
 };
 
@@ -280,6 +288,23 @@ export function boundaryTailProposal(branch: Entry[], tailTokens: number): strin
 }
 
 /**
+ * The tail measurement the imminence margin's no-blocker branch uses (owner ruling
+ * 2026-11-18: the margin's reservation is what the next compaction cannot legally fold —
+ * with nothing blocking, that is the region the next snap will keep). Runs the SAME
+ * closest-to-target boundary scan the snap runs (nothing blocks, so the legal region is the
+ * whole branch) and reports the measured tail of the boundary it would keep; when no
+ * boundary qualifies, the resolved target itself is the reservation. Lives beside the snap
+ * arithmetic on purpose: the two must never drift.
+ */
+export function reserveTailMeasurement(branch: Entry[], resolvedTail: number): number {
+	// A branch with no source entries has nothing to keep verbatim — the reservation is 0.
+	// (boundaryTailProposal throws on exactly this shape, and /om:status runs on any branch.)
+	if (!branch.some((entry) => isSourceEntry(entry))) return 0;
+	const proposal = boundaryTailProposal(branch, resolvedTail);
+	return snapCutoff(branch, proposal, resolvedTail).tail ?? resolvedTail;
+}
+
+/**
  * Shared compaction preparation: wait for in-flight observers (unless the R5 fast path proves
  * the wait is a no-op), snap the cutoff to a canonical unit boundary inside the legal region,
  * and render the summary block from the observation pool plus the long-term tier read live
@@ -296,7 +321,11 @@ export async function prepareCompactionDraft(
 	inputs: CompactionPreparationInputs,
 	runtime: Runtime,
 ): Promise<CompactionDraft> {
-	const tailTokens = runtime.config.tailTokens;
+	// The verbatim-tail target is WINDOW-RELATIVE (task f144ad12): resolved through the same
+	// min() chain as compactLimit/observeFloor against the CURRENT session model's window,
+	// snapshotted at the boundary event by the caller. Unknown window → the configured
+	// `tailTokens` absolute (resolveLimits' fallback).
+	const { tail: tailTokens } = resolveLimits(runtime.config, { contextWindow: inputs.contextWindow });
 
 	let branch = inputs.getBranch();
 	const proposal =
@@ -352,6 +381,7 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 					getBranch: () =>
 						(ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? (event.branchEntries as Entry[]),
 					proposedFirstKeptEntryId: firstKeptEntryId,
+					contextWindow: sessionContextWindow(ctx),
 					notify: hasUI
 						? (message, level) => ctx.ui.notify(message, level)
 						: undefined,

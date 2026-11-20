@@ -8,6 +8,8 @@ import {
 	poolTokens,
 	promotableObservations,
 	rawTokensAfterIndex,
+	resolveImminenceMargin,
+	scanReserveTokens,
 	scanUnitFlags,
 	sumSessionCost,
 	unresolvedCliffs,
@@ -16,6 +18,7 @@ import {
 import { listTopics, readJourney } from "../memory/paths.js";
 import { estimateStringTokens } from "../tokens.js";
 import { resolveLimits, sessionContextWindow } from "../config.js";
+import { reserveTailMeasurement } from "../hooks/compaction-hook.js";
 import type { Runtime } from "../runtime.js";
 import { renderTimeline } from "../ui/timeline.js";
 
@@ -34,7 +37,13 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			// Window-aware limits, resolved against the CURRENT session model — the same chain the
 			// observer trigger, footer gauges and compaction hook use, so the status display can
 			// never disagree with what the clocks actually do.
-			const { compactLimit, observeFloor } = resolveLimits(runtime.config, { contextWindow: sessionContextWindow(ctx) });
+			const window = sessionContextWindow(ctx);
+			const { compactLimit, observeFloor, tail: resolvedTail } = resolveLimits(runtime.config, { contextWindow: window });
+			// The imminence margin, resolved the SAME way the eviction flush resolves it (the scan
+			// reserve moves as the blocking backlog moves — that is the honest display).
+			const inFlightUnitIds = inFlightUnitIdsOf(runtime.observersInFlight.values());
+			const scanReserve = scanReserveTokens(branch, inFlightUnitIds) ?? reserveTailMeasurement(branch, resolvedTail);
+			const imminenceMargin = resolveImminenceMargin(scanReserve, runtime.config.imminenceMarginPercent, window);
 			// Engagement floor: window-aware limit resolution against the CURRENT session model (the
 			// same chain the trigger, gauges and hook use). While the branch's total raw tokens sit
 			// below the floor the observer clock is disengaged — this line shows the engagement
@@ -95,6 +104,7 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`  topic files: ${topicCount}`,
 				`  journey: ${journey ? `~${estimateStringTokens(journey).toLocaleString()} / ${runtime.config.journeyTargetTokens.toLocaleString()} tok` : "none yet"}`,
 				`  context: ${contextTokens != null ? contextTokens.toLocaleString() : "?"} / ${compactLimit.toLocaleString()} tok`,
+				`  verbatim tail: ${resolvedTail.toLocaleString()} tok / imminence margin: ${imminenceMargin.toLocaleString()} tok (resolved)`,
 				`  session cost: $${costUsd.toFixed(4)} (${runs} run${runs === 1 ? "" : "s"})`,
 				runtime.lastWorkerError ? `  last error: ${runtime.lastWorkerError}` : `  last error: none`,
 				"",

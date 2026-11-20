@@ -6,10 +6,13 @@ import {
 	filterEvictableSpans,
 	isEditableContextTarget,
 	isCompactionImminent,
+	resolveImminenceMargin,
+	scanReserveTokens,
 	spanEvictionDrafts,
 	type EvictionFlushInputs,
 	type EvictionSpan,
 } from "../src/ledger/eviction.js";
+import { DEFAULTS, resolveLimits } from "../src/config.js";
 import { buildCompactionProjection } from "../src/ledger/projection.js";
 import { snapCutoff } from "../src/hooks/compaction-hook.js";
 import { estimateEntryTokens } from "../src/tokens.js";
@@ -20,6 +23,7 @@ import {
 	compactionEntry,
 	contextEditEntry,
 	observation,
+	observationsPendingEntry,
 	observationsRecordedEntry,
 	rawMessage,
 	toolResultMessage,
@@ -47,6 +51,7 @@ const BASE_INPUTS: EvictionFlushInputs = {
 	windowTokens: 100_000,
 	contextTokens: null,
 	compactLimit: 1000,
+	imminenceMargin: 20_000,
 };
 
 /** A complete turn: user prompt → assistant tool call → its oversized result. */
@@ -176,13 +181,122 @@ describe("isEditableContextTarget", () => {
 });
 
 describe("isCompactionImminent", () => {
-	it("fires at-or-inside the fixed 20k imminence margin of the compaction threshold and stays silent below it", () => {
-		// AC 5: the margin is a FIXED-CONSTANT placeholder (20 000) — chunkTokens no longer
-		// shapes anything behavioral under the canonical unit partition.
-		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, compactLimit: 100_000 };
+	// Task f144ad12: the margin is no longer a fixed constant — it is the RESOLVED value the
+	// flush computes (branch scan reserve capped by imminenceMarginPercent × window) and
+	// passes in as a number; the guard itself stays pure and subtracts whatever it is given.
+	it("fires at-or-inside the margin the flush passed in and stays silent below it", () => {
+		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, compactLimit: 100_000, imminenceMargin: 20_000 };
 		expect(isCompactionImminent({ ...inputs, contextTokens: 79_999 })).toBe(false);
 		expect(isCompactionImminent({ ...inputs, contextTokens: 80_000 })).toBe(true);
 		expect(isCompactionImminent({ ...inputs, contextTokens: null })).toBe(false);
+	});
+
+	it("is pure: the same inputs subtract whatever margin the flush resolved", () => {
+		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, compactLimit: 100_000, contextTokens: 82_000 };
+		expect(isCompactionImminent({ ...inputs, imminenceMargin: 20_000 })).toBe(true); // 82k ≥ 100k − 20k
+		expect(isCompactionImminent({ ...inputs, imminenceMargin: 15_000 })).toBe(false); // 82k < 100k − 15k
+	});
+});
+
+describe("scanReserveTokens — the branch-measured reservation", () => {
+	// One observed unit [u1, r1], one UNOBSERVED (blocking) unit [u2, r2]: the reserve is the
+	// raw mass from u2's start to the tip — everything the next compaction cannot fold.
+	function backlogBranch(): TestEntry[] {
+		return [
+			rawMessage("u1", "turn one"),
+			toolResultMessage("r1", GIANT),
+			observationsRecordedEntry("om1", { observations: [observation("2026-05-02T09:00:00")], coversUpToId: "r1" }),
+			rawMessage("u2", "turn two"),
+			toolResultMessage("r2", GIANT),
+		];
+	}
+
+	it("measures from the oldest blocking unit's start to the branch tip", () => {
+		const branch = backlogBranch();
+		// u2 (~2 tok) + r2 (~10k tok).
+		const reserve = scanReserveTokens(branch as never);
+		expect(reserve).toBeGreaterThan(9_000);
+		expect(reserve).toBeLessThan(11_000);
+	});
+
+	it("returns undefined when nothing blocks (the caller substitutes the tail region)", () => {
+		// Everything observed → no un-compactible backlog mass.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "turn one"),
+			toolResultMessage("r1", GIANT),
+			observationsRecordedEntry("om1", { observations: [observation("2026-05-02T09:00:00")], coversUpToId: "r1" }),
+		];
+		expect(scanReserveTokens(branch as never)).toBeUndefined();
+	});
+
+	it("treats an in-flight unit as blocking even when its attempts are exhausted (the overlay feeds the scan)", () => {
+		// Exhausted unit [u1, r1] renders gap notices at compaction — it does NOT block the cut...
+		const branch: TestEntry[] = [
+			rawMessage("u1", "turn one"),
+			toolResultMessage("r1", GIANT),
+			observationsPendingEntry("p1", { coversUpToId: "r1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			rawMessage("u2", "turn two"),
+			toolResultMessage("r2", GIANT),
+		];
+		const withoutOverlay = scanReserveTokens(branch as never);
+		// Reserve = u2 + r2 only (~10k): the exhausted unit is honest accounting.
+		expect(withoutOverlay).toBeGreaterThan(9_000);
+		expect(withoutOverlay).toBeLessThan(11_000);
+		// ...but an in-flight observer working it DOES block: its commit could un-exhaust the
+		// unit and pull the cutoff deeper — the reserve starts at u1 (~20k).
+		expect(scanReserveTokens(branch as never, new Set(["r1"]))).toBeGreaterThan(20_000);
+	});
+});
+
+describe("resolveImminenceMargin — min(scanReserve, percent × window)", () => {
+	const MARGIN_PERCENT = 10;
+
+	it("caps the reservation at the uniform percent-of-window dial", () => {
+		expect(resolveImminenceMargin(20_010, MARGIN_PERCENT, 200_000)).toBe(20_000);
+		expect(resolveImminenceMargin(50_000, MARGIN_PERCENT, 200_000)).toBe(20_000);
+		expect(resolveImminenceMargin(5_000, MARGIN_PERCENT, 200_000)).toBe(5_000);
+	});
+
+	it("falls back to the reserve alone when the window is unknown (no percent term)", () => {
+		expect(resolveImminenceMargin(20_010, MARGIN_PERCENT, undefined)).toBe(20_010);
+		expect(resolveImminenceMargin(500, MARGIN_PERCENT, undefined)).toBe(500);
+	});
+
+	// AC 3: under the DEFAULT config at an 8k window the guard line compactLimit − margin stays
+	// positive when no backlog exists (eviction can still fire): the resolved tail is 800, the
+	// percent term is 800, and the resolved compact limit is 6 000 → the line sits at 5 200.
+	it("default config + 8k window + no backlog: margin 800, guard line 5 200 > 0", () => {
+		const { compactLimit, tail } = resolveLimits(DEFAULTS, { contextWindow: 8_000 });
+		expect(compactLimit).toBe(6_000);
+		expect(tail).toBe(800);
+		const margin = resolveImminenceMargin(tail, MARGIN_PERCENT, 8_000);
+		expect(margin).toBe(800);
+		expect(compactLimit - margin).toBe(5_200);
+		expect(
+			isCompactionImminent({
+				minTokens: 1,
+				tailTokens: tail,
+				windowTokens: 40_000,
+				contextTokens: 5_000,
+				compactLimit,
+				imminenceMargin: margin,
+			}),
+		).toBe(false);
+	});
+
+	// The big-backlog state: the reserve swallows the limit → the guard fires for every
+	// contextTokens → eviction stands down. BY DESIGN (owner ruling 2026-11-18: the margin is
+	// the reservation; when the un-compactible mass swallows the limit the next compaction
+	// folds everything rootward of the blocker immediately — evicting first is pure
+	// redundancy). The original 8k bug was categorically different: a FIXED margin was
+	// always-huge regardless of state.
+	it("a backlog that swallows the limit makes the guard always-true (honest stand-down, by design)", () => {
+		expect(resolveImminenceMargin(150_000, MARGIN_PERCENT, 200_000)).toBe(20_000); // percent term caps
+		const unbounded = resolveImminenceMargin(150_000, MARGIN_PERCENT, undefined);
+		expect(unbounded).toBe(150_000); // unknown window: the reserve alone
+		expect(
+			isCompactionImminent({ ...BASE_INPUTS, contextTokens: 0, compactLimit: 100_000, imminenceMargin: unbounded }),
+		).toBe(true);
 	});
 });
 

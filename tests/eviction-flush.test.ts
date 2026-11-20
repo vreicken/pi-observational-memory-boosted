@@ -194,14 +194,68 @@ describe("registerEvictionFlush", () => {
 	});
 
 	it("still flushes just outside the imminence window (the guard is a boundary, not a blanket veto)", () => {
+		// Task f144ad12: the margin is now BRANCH-MEASURED (the scan reserve: raw tokens from the
+		// oldest blocking unit's start to the tip ≈ 20,002 on this fixture — u2 + the 20k tail),
+		// so the boundary sits at ≈79,998, not exactly 80,000. 79,000 is comfortably outside.
 		const { runtime, turn, ctx } = makeHarness({
 			branch: observedBranch(),
 			compactAtContextTokens: 100_000,
-			liveTokens: 79_999,
+			liveTokens: 79_000,
 		});
 		runtime.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
 		const entries = turn[0](turnEvent(), ctx)?.entries ?? [];
 		expect(entries.map((entry) => (entry as { targetId?: string }).targetId)).toEqual(["u1", "a1", "r1"]);
+	});
+
+	// AC 3: the margin's percent term is a percent OF THE CURRENT session model's window, so a
+	// small window shrinks the margin (and the resolved tail with it) — under the DEFAULT
+	// config at an 8k window the guard line stays positive and eviction can still fire, where
+	// the legacy fixed 20 000 margin made the line negative and eviction never fired.
+	it("default config, 8k window: the margin follows the window down and eviction still fires", () => {
+		// Resolved: compactLimit 6,000, tail 800, margin min(reserve ≈ 20,002, 10% × 8k = 800) =
+		// 800 → guard line 5,200. Live usage 5,000 sits below it → flush.
+		const { runtime, turn, ctx } = makeHarness({
+			branch: observedBranch(),
+			liveTokens: 5_000,
+			sessionModelContextWindow: 8_000,
+		});
+		runtime.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
+		const entries = turn[0](turnEvent(), ctx)?.entries ?? [];
+		expect(entries.map((entry) => (entry as { targetId?: string }).targetId)).toEqual(["u1", "a1", "r1"]);
+
+		// Just above the guard line: imminent → stand down.
+		const { runtime: rt2, turn: turn2, ctx: ctx2 } = makeHarness({
+			branch: observedBranch(),
+			liveTokens: 5_300,
+			sessionModelContextWindow: 8_000,
+		});
+		rt2.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
+		expect(turn2[0](turnEvent(), ctx2)).toBeUndefined();
+	});
+
+	// AC 6 (live-safety): changing the window mid-session changes only FUTURE guard outcomes —
+	// never the branch, never unit identity, never markers. The same pending candidate against
+	// the same branch flips from stand-down to flush purely because the window (and with it the
+	// resolved compact limit and margin) moved; the branch is byte-identical throughout.
+	it("a mid-session window change flips only the guard outcome — the branch is untouched", () => {
+		const branch = observedBranch();
+		const before = JSON.stringify(branch);
+		const { runtime, turn, ctx } = makeHarness({
+			branch,
+			liveTokens: 95_000,
+			sessionModelContextWindow: 128_000, // compactLimit 96k, margin 12.8k → 95k imminent
+		});
+		runtime.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
+		expect(turn[0](turnEvent(), ctx)).toBeUndefined();
+		expect(JSON.stringify(branch)).toBe(before);
+
+		// The model moves to 1M: same live usage, same branch → compactLimit 150k, margin 20k →
+		// 95k is NOT imminent → the SAME candidate now flushes. Only the decision changed.
+		ctx.model = { contextWindow: 1_000_000 };
+		runtime.pendingEvictions.push({ entryIds: ["u1", "a1", "r1"], coversUpToId: "r1", tokens: 9000 });
+		const entries = turn[0](turnEvent(), ctx)?.entries ?? [];
+		expect(entries.map((entry) => (entry as { targetId?: string }).targetId)).toEqual(["u1", "a1", "r1"]);
+		expect(JSON.stringify(branch)).toBe(before);
 	});
 it("feeds the RESOLVED compactLimit into the imminence guard (window-aware, not the raw absolute)", () => {
 	// The resolved limit is min(absolute, percent × window) — with a 128k model and a 200k

@@ -170,6 +170,47 @@ describe("registerCompactionHook", () => {
 		expect(result.compaction.summary).toContain("late");
 	});
 
+	it("resolves the verbatim tail window-relatively from the CURRENT session model (task f144ad12)", async () => {
+		const harness = makeHarness();
+		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
+		// The RAW absolute stays 20 000; the CURRENT model's window is tiny, so the percent term
+		// binds: min(20 000, 10% × 300 = 30, compactLimit 225) = 30 — exact at the raw-3 boundary
+		// (candidate tails are 50/40/30/20; the unobserved raw-5 unit bounds the legal region).
+		harness.ctx.model = { contextWindow: 300 };
+
+		const result = (await harness.handler(event(branchFixture()), harness.ctx)) as {
+			compaction: { firstKeptEntryId: string };
+		};
+
+		// Tail 30 is exact at the raw-3 boundary → keep raw-4. (The un-windowed 20 000 target sits
+		// above every candidate tail (50/40/30/20), so it keeps the shallowest boundary raw-2.)
+		expect(harness.runtime.config.tailTokens).toBe(20_000);
+		expect(result.compaction.firstKeptEntryId).toBe("raw-4");
+		expect(harness.runtime.lastCompactionObserverWait).toBe("skipped");
+	});
+
+	// AC 6 (live-safety): a mid-session window change moves only FUTURE cut decisions — never
+	// unit identity, never markers, never existing compaction entries.
+	it("a mid-session window change alters only the next snap — nothing durable moves", async () => {
+		const harness = makeHarness();
+		harness.runtime.memoryRoot = join(root, ".memory", "sess-1");
+		const branch = branchFixture();
+		const branchLength = branch.length;
+
+		harness.ctx.model = { contextWindow: 300 }; // resolved tail 30 → keep raw-4
+		const small = (await harness.handler(event(branch), harness.ctx)) as { compaction: { firstKeptEntryId: string } };
+
+		harness.ctx.model = { contextWindow: 1_000_000 }; // resolved tail 20 000 → shallowest boundary, keep raw-2
+		const frontier = (await harness.handler(event(branch), harness.ctx)) as { compaction: { firstKeptEntryId: string } };
+
+		expect(small.compaction.firstKeptEntryId).toBe("raw-4");
+		expect(frontier.compaction.firstKeptEntryId).toBe("raw-2");
+		// Same config, same branch: only the window moved. No durable record was written and no
+		// entry was appended — existing compaction entries and markers are untouched.
+		expect(harness.appended).toEqual([]);
+		expect(branch).toHaveLength(branchLength);
+	});
+
 	it("waits for observers, recomputes the snap, then renders", async () => {
 		// The branch is mutable: an observer commits a new chunk while compaction waits, which is
 		// exactly the state the pre-wait snap cannot see. A run that skipped the re-read (or just

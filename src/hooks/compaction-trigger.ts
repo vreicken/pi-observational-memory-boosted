@@ -91,6 +91,7 @@ export function registerCompactionTrigger(pi: ExtensionAPI, runtime: Runtime): v
 			const draft = await prepareCompactionDraft(
 				{
 					getBranch: () => ctx.sessionManager.getBranch() as Entry[],
+					contextWindow: sessionContextWindow(ctx),
 					notify: hasUI ? (text, level) => ui?.notify(text, level) : undefined,
 				},
 				runtime,

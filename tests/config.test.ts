@@ -224,22 +224,30 @@ describe("loadConfig — observeFromTokens (engagement floor)", () => {
 	});
 });
 
-describe("window-aware percent keys (compactWindowPercent / engageObserverPercent)", () => {
-	it("defaults need zero config: compact 75% and engage 30% of the model window", () => {
+describe("window-aware percent keys (compactWindowPercent / engageObserverPercent / tailPercent / imminenceMarginPercent)", () => {
+	it("defaults need zero config: compact 75% and engage 30% of the model window; tail and margin 10% each", () => {
 		expect(DEFAULTS.compactWindowPercent).toBe(75);
 		expect(DEFAULTS.engageObserverPercent).toBe(30);
+		expect(DEFAULTS.tailPercent).toBe(10);
+		expect(DEFAULTS.imminenceMarginPercent).toBe(10);
 		const config = loadConfig(cwd);
 		expect(config.compactWindowPercent).toBe(75);
 		expect(config.engageObserverPercent).toBe(30);
+		expect(config.tailPercent).toBe(10);
+		expect(config.imminenceMarginPercent).toBe(10);
 	});
 
 	it("accepts fractional percents in (0, 100] — the integer validator rejects them by design", () => {
-		writeSettings({ compactWindowPercent: 37.5, engageObserverPercent: 12.5 });
+		writeSettings({ compactWindowPercent: 37.5, engageObserverPercent: 12.5, tailPercent: 6.25, imminenceMarginPercent: 3.5 });
 		const config = loadConfig(cwd);
 		expect(config.compactWindowPercent).toBe(37.5);
 		expect(config.engageObserverPercent).toBe(12.5);
-		writeSettings({ compactWindowPercent: 100 });
+		expect(config.tailPercent).toBe(6.25);
+		expect(config.imminenceMarginPercent).toBe(3.5);
+		writeSettings({ compactWindowPercent: 100, tailPercent: 100, imminenceMarginPercent: 100 });
 		expect(loadConfig(cwd).compactWindowPercent).toBe(100);
+		expect(loadConfig(cwd).tailPercent).toBe(100);
+		expect(loadConfig(cwd).imminenceMarginPercent).toBe(100);
 	});
 
 	it("ignores junk / out-of-range / non-finite percents — they fall back to DEFAULTS, never coerce", () => {
@@ -248,6 +256,10 @@ describe("window-aware percent keys (compactWindowPercent / engageObserverPercen
 			expect(loadConfig(cwd).compactWindowPercent).toBe(DEFAULTS.compactWindowPercent);
 			writeSettings({ engageObserverPercent: junk as never });
 			expect(loadConfig(cwd).engageObserverPercent).toBe(DEFAULTS.engageObserverPercent);
+			writeSettings({ tailPercent: junk as never });
+			expect(loadConfig(cwd).tailPercent).toBe(DEFAULTS.tailPercent);
+			writeSettings({ imminenceMarginPercent: junk as never });
+			expect(loadConfig(cwd).imminenceMarginPercent).toBe(DEFAULTS.imminenceMarginPercent);
 		}
 	});
 });
@@ -257,9 +269,34 @@ describe("resolveLimits — the min() resolution chain", () => {
 
 	it("resolves percents of the window and divides by 100 exactly once", () => {
 		// 1M window: absolutes win (150k > 750k? no — 750k > 150k → absolute wins) → 150k / 68k.
-		expect(resolveLimits(config, { contextWindow: 1_000_000 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
-		// 128k window: percents win → 96k compact / 38.4k floor.
-		expect(resolveLimits(config, { contextWindow: 128_000 })).toEqual({ compactLimit: 96_000, observeFloor: 38_400 });
+		expect(resolveLimits(config, { contextWindow: 1_000_000 })).toEqual({
+			compactLimit: 150_000,
+			observeFloor: 68_000,
+			tail: 20_000,
+		});
+		// 128k window: percents win → 96k compact / 38.4k floor; tail min(20k, 12.8k, 96k) = 12.8k.
+		expect(resolveLimits(config, { contextWindow: 128_000 })).toEqual({
+			compactLimit: 96_000,
+			observeFloor: 38_400,
+			tail: 12_800,
+		});
+	});
+
+	it("resolves the tail through its own min() chain (absolute, percent of window, compactLimit clamp)", () => {
+		// The absolute binds on a huge window.
+		expect(resolveLimits(config, { contextWindow: 1_000_000 }).tail).toBe(20_000);
+		// The percent binds on a mid-size window (10% × 200k = 20k ties the absolute; 10% × 100k = 10k binds).
+		expect(resolveLimits(config, { contextWindow: 100_000 }).tail).toBe(10_000);
+		// The compactLimit clamp binds when the dial is deliberately inverted (tail% ≥ compact%).
+		// EQUALITY is reachable and ACCEPTED (owner ruling 2026-11-18: uniform 0–100 metric,
+		// no adversarial-config protection — "we can't fix a stupid").
+		const inverted = resolveLimits(
+			{ ...config, compactAtContextTokens: 150_000, compactWindowPercent: 25, tailTokens: 500_000, tailPercent: 50 },
+			{ contextWindow: 200_000 },
+		);
+		expect(inverted.compactLimit).toBe(50_000);
+		expect(inverted.tail).toBe(50_000);
+		expect(inverted.tail).toBeLessThanOrEqual(inverted.compactLimit);
 	});
 
 	it("clamps the floor to the compact limit when engage% ≥ compact% (independent dials, owner decision)", () => {
@@ -299,12 +336,12 @@ describe("resolveLimits — the min() resolution chain", () => {
 	});
 
 	it("falls back to the configured absolutes when the model or its window is unknown (no clamp)", () => {
-		expect(resolveLimits(config, undefined)).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
-		expect(resolveLimits(config, {})).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+		expect(resolveLimits(config, undefined)).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
+		expect(resolveLimits(config, {})).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
 		// Virtual-model safety: a degenerate window (0 / negative / NaN) must not clamp the dials.
-		expect(resolveLimits(config, { contextWindow: 0 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
-		expect(resolveLimits(config, { contextWindow: -5 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
-		expect(resolveLimits(config, { contextWindow: Number.NaN })).toEqual({ compactLimit: 150_000, observeFloor: 68_000 });
+		expect(resolveLimits(config, { contextWindow: 0 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
+		expect(resolveLimits(config, { contextWindow: -5 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
+		expect(resolveLimits(config, { contextWindow: Number.NaN })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
 	});
 
 	it("re-resolves against the CURRENT model (stateless — a mid-session model change is respected)", () => {
@@ -314,24 +351,48 @@ describe("resolveLimits — the min() resolution chain", () => {
 		expect(frontier.compactLimit).toBe(150_000);
 		expect(local.compactLimit).toBe(96_000);
 		expect(local.observeFloor).toBeLessThan(frontier.observeFloor);
+		expect(local.tail).toBeLessThan(frontier.tail);
 	});
 
-	it("holds the structural ordering observeFloor ≤ compactLimit ≤ compactAtContextTokens under random-ish combos", () => {
-		const windows = [8_192, 16_384, 32_000, 128_000, 262_144, 1_000_000];
+	it("holds the structural ordering observeFloor ≤ compactLimit ≤ compactAtContextTokens ∧ tail ≤ compactLimit under random-ish combos", () => {
+		const windows = [8_000, 8_192, 16_384, 32_000, 128_000, 200_000, 262_144, 1_000_000];
 		const combos = [
-			{ compactAtContextTokens: 150_000, observeFromTokens: 68_000, compactWindowPercent: 75, engageObserverPercent: 30 },
-			{ compactAtContextTokens: 40_000, observeFromTokens: 68_000, compactWindowPercent: 75, engageObserverPercent: 30 },
-			{ compactAtContextTokens: 150_000, observeFromTokens: 0, compactWindowPercent: 25, engageObserverPercent: 100 },
-			{ compactAtContextTokens: 20_000, observeFromTokens: 100_000, compactWindowPercent: 100, engageObserverPercent: 100 },
+			{ compactAtContextTokens: 150_000, observeFromTokens: 68_000, compactWindowPercent: 75, engageObserverPercent: 30, tailTokens: 20_000, tailPercent: 10 },
+			{ compactAtContextTokens: 40_000, observeFromTokens: 68_000, compactWindowPercent: 75, engageObserverPercent: 30, tailTokens: 20_000, tailPercent: 10 },
+			{ compactAtContextTokens: 150_000, observeFromTokens: 0, compactWindowPercent: 25, engageObserverPercent: 100, tailTokens: 20_000, tailPercent: 100 },
+			{ compactAtContextTokens: 20_000, observeFromTokens: 100_000, compactWindowPercent: 100, engageObserverPercent: 100, tailTokens: 100_000, tailPercent: 100 },
 		];
 		for (const combo of combos) {
 			for (const window of windows) {
-				const { compactLimit, observeFloor } = resolveLimits({ ...DEFAULTS, ...combo }, { contextWindow: window });
+				const { compactLimit, observeFloor, tail } = resolveLimits({ ...DEFAULTS, ...combo }, { contextWindow: window });
 				expect(observeFloor).toBeLessThanOrEqual(compactLimit);
 				expect(compactLimit).toBeLessThanOrEqual(combo.compactAtContextTokens);
 				expect(compactLimit).toBeLessThanOrEqual((combo.compactWindowPercent / 100) * window + 1e-9);
+				// The tail's own chain: ≤ compactLimit (clamped, equality accepted for inverted
+				// dials) and ≤ its percent-of-window term.
+				expect(tail).toBeLessThanOrEqual(compactLimit + 1e-9);
+				expect(tail).toBeLessThanOrEqual(combo.tailTokens);
+				expect(tail).toBeLessThanOrEqual((combo.tailPercent / 100) * window + 1e-9);
 			}
 		}
+	});
+
+	// AC 4: with the DEFAULT config and a ≥200k window, the resolved tail (and the no-backlog
+	// imminence margin — see eviction.test.ts) equals today's fixed 20 000.
+	it("default config, ≥200k windows: the resolved tail stays exactly the legacy 20 000", () => {
+		for (const window of [200_000, 262_144, 1_000_000]) {
+			expect(resolveLimits(DEFAULTS, { contextWindow: window }).tail).toBe(20_000);
+		}
+	});
+
+	// AC 2's motivating failure, now structurally gone: at an 8k window the resolved compact
+	// limit is ~6k and the resolved tail follows it down (the old fixed 20k tail was larger
+	// than the whole compactable budget).
+	it("default config, 8k window: the tail follows the compact limit down instead of dwarfing it", () => {
+		const { compactLimit, tail } = resolveLimits(DEFAULTS, { contextWindow: 8_000 });
+		expect(compactLimit).toBe(6_000);
+		expect(tail).toBe(800);
+		expect(tail).toBeLessThan(compactLimit);
 	});
 });
 

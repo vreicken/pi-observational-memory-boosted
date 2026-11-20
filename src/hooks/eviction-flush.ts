@@ -24,9 +24,10 @@ import type {
 	TurnEndEvent,
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { confirmedEvictionSpans, filterEvictableSpans, omissionTargetIds, rawTokensSinceLastCompaction, spanEvictionDrafts, type EvictionSpan, type Entry } from "../ledger/index.js";
+import { confirmedEvictionSpans, filterEvictableSpans, omissionTargetIds, rawTokensSinceLastCompaction, resolveImminenceMargin, scanReserveTokens, spanEvictionDrafts, type EvictionSpan, type Entry } from "../ledger/index.js";
 import { resolveLimits, sessionContextWindow } from "../config.js";
 import type { Runtime } from "../runtime.js";
+import { reserveTailMeasurement } from "./compaction-hook.js";
 
 type FlushContext = ExtensionContext & {
 	sessionManager: { getBranch: () => unknown[] };
@@ -63,13 +64,23 @@ export function evaluateEvictionFlush(
 	// absolute — otherwise eviction's "compaction is imminent" notion diverges from the actual
 	// compaction trigger once the percent dials exist. Unknown model/window → the absolute
 	// (resolveLimits' fallback), the same number the pre-percent code used.
-	const { compactLimit } = resolveLimits(runtime.config, { contextWindow: sessionContextWindow(ctx) });
+	const window = sessionContextWindow(ctx);
+	const { compactLimit, tail: resolvedTail } = resolveLimits(runtime.config, { contextWindow: window });
+	// The margin is the RESOLVED reservation (task f144ad12), computed HERE from the live
+	// branch + config + window — `isCompactionImminent` stays pure. The scan reserve is the
+	// raw mass from the oldest blocking unit's start to the tip (in-flight overlay included);
+	// with nothing blocking it is the region the next snap keeps, measured with the same snap
+	// arithmetic (`reserveTailMeasurement`), which lands near the resolved tail target.
+	const inFlightUnitIds = runtime.inFlightObserverUnitIds();
+	const scanReserve = scanReserveTokens(branch, inFlightUnitIds) ?? reserveTailMeasurement(branch, resolvedTail);
+	const imminenceMargin = resolveImminenceMargin(scanReserve, runtime.config.imminenceMarginPercent, window);
 	const spans = filterEvictableSpans(branch, pending, {
 		minTokens: runtime.config.evictionMinTokens,
-		tailTokens: runtime.config.tailTokens,
+		tailTokens: resolvedTail,
 		windowTokens: runtime.config.evictionWindowTokens,
 		contextTokens,
 		compactLimit,
+		imminenceMargin,
 	});
 
 	const drafts = spans.flatMap(spanEvictionDrafts);

@@ -51,8 +51,29 @@ export interface Config {
 	 * down to ~23k windows.
 	 */
 	engageObserverPercent: number;
-	/** Verbatim raw tail kept after the cutoff; snaps to a chunk boundary. */
+	/** Verbatim raw tail kept after the cutoff; snaps to a unit boundary. Absolute side of the
+	 * tail's min() chain — see `tailPercent`. */
 	tailTokens: number;
+	/**
+	 * Verbatim-tail percent OF THE CURRENT SESSION MODEL'S context window (independent dial,
+	 * same 0–100 metric as every other percent). The effective tail is
+	 * min(tailTokens, this% × window, compactLimit) — the clamp preserves tail ≤ compactLimit
+	 * for every config+window combination. EQUALITY is reachable (tail% ≥ compact% and
+	 * tailTokens ≥ compactLimit): a deliberately inverted config may target the whole
+	 * compactable budget — accepted, no adversarial-config protection (documented in
+	 * resolveLimits too). Default 10 lands exactly on today's 20 000 tail at the 200k
+	 * reference window. Percent in (0, 100]; divided by 100 at resolve time.
+	 */
+	tailPercent: number;
+	/**
+	 * Compaction-imminence margin percent OF THE CURRENT SESSION MODEL'S context window
+	 * (independent dial). The effective margin is min(scanReserve, this% × window), where
+	 * scanReserve is the branch-measured reservation: raw tokens from the oldest blocking
+	 * unit's start to the branch tip (the region the next compaction cannot legally fold);
+	 * when nothing blocks, the resolved tail region. Default 10 lands exactly on today's
+	 * 20 000 margin at the 200k reference window with no backlog. Percent in (0, 100].
+	 */
+	imminenceMarginPercent: number;
 	/**
 	 * Target size of `.memory/JOURNEY.md`, the running descriptive project history the
 	 * consolidator appends to and pushes into every compaction block. When the file grows past
@@ -117,6 +138,8 @@ export const DEFAULTS: Config = {
 	compactWindowPercent: 75,
 	engageObserverPercent: 30,
 	tailTokens: 20_000,
+	tailPercent: 10,
+	imminenceMarginPercent: 10,
 	journeyTargetTokens: 1_000,
 	observerConcurrency: 4,
 	resumeAfterMidRunCompaction: true,
@@ -213,6 +236,10 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	if (compactWindowPercent !== undefined) normalized.compactWindowPercent = compactWindowPercent;
 	const engageObserverPercent = percentOrUndefined(value.engageObserverPercent);
 	if (engageObserverPercent !== undefined) normalized.engageObserverPercent = engageObserverPercent;
+	const tailPercent = percentOrUndefined(value.tailPercent);
+	if (tailPercent !== undefined) normalized.tailPercent = tailPercent;
+	const imminenceMarginPercent = percentOrUndefined(value.imminenceMarginPercent);
+	if (imminenceMarginPercent !== undefined) normalized.imminenceMarginPercent = imminenceMarginPercent;
 	if (typeof value.enabledByDefault === "boolean") normalized.enabledByDefault = value.enabledByDefault;
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
@@ -328,6 +355,8 @@ export type ResolvedLimits = {
 	compactLimit: number;
 	/** The effective observer engagement floor for the CURRENT session model. */
 	observeFloor: number;
+	/** The effective verbatim-tail target for the CURRENT session model. */
+	tail: number;
 };
 
 /**
@@ -339,23 +368,37 @@ export type ResolvedLimits = {
  *   compactLimit  = min( compactAtContextTokens,  compactWindowPercent/100 × window )
  *   observeFloor = min( observeFromTokens,       engageObserverPercent/100 × window,
  *                        compactLimit )   ← clamp, ONLY because the dials are independent
+ *   tail         = min( tailTokens,             tailPercent/100 × window,
+ *                        compactLimit )   ← clamp, same independent-dials cost
  *
- * The clamp is the honest cost of independence: a user CAN set engage% ≥ compact% and recreate
- * the broken geometry — the floor silently clamps to the compact limit, so the structural
- * ordering guarantee `observeFloor ≤ compactLimit ≤ compactAtContextTokens` holds for EVERY
- * config+model combination, no user value can invert it. (compactLimit ≤
- * compactWindowPercent/100 × window ≤ window always holds; the percent is validated ≤ 100.)
+ * The clamps are the honest cost of independence: a user CAN set engage% ≥ compact% (floor
+ * silently clamps to the compact limit) or tail% ≥ compact% with tailTokens ≥ compactLimit
+ * (tail EQUALS the compact limit — the tail target then spans the whole compactable budget).
+ * The structural ordering guarantee
+ *
+ *   observeFloor ≤ compactLimit ≤ compactAtContextTokens   ∧   tail ≤ compactLimit
+ *
+ * holds for EVERY config+model combination. No tail-vs-observeFloor ordering is required
+ * (the floor governs engagement, the tail governs the cut; their mutual order is free).
+ * The tail equality case is ACCEPTED (owner ruling 2026-11-18, uniform 0–100 metric:
+ * "we can't fix a stupid" — deliberately inverted dials are the user's own responsibility;
+ * documented at the `tailPercent` dial too). (compactLimit ≤ compactWindowPercent/100 ×
+ * window ≤ window always holds; every percent is validated in (0, 100].)
  *
  * Pure and stateless: evaluated against the CURRENT session model at each use site (a few float
  * ops on paths that already run ledger folds), so a mid-session model change is reflected at
  * the next boundary for free — no `model_select` subscription needed. Unknown model/window →
- * the configured absolutes only (no clamp in that case; ordering then relies on user config,
- * same as today).
+ * the configured absolutes only (tail falls back to `tailTokens`; no clamp in that case;
+ * ordering then relies on user config, same as today).
  */
 export function resolveLimits(config: Config, sessionModel?: { contextWindow?: number } | undefined): ResolvedLimits {
 	const window = sessionModel?.contextWindow;
 	if (typeof window !== "number" || !Number.isFinite(window) || window <= 0) {
-		return { compactLimit: config.compactAtContextTokens, observeFloor: config.observeFromTokens };
+		return {
+			compactLimit: config.compactAtContextTokens,
+			observeFloor: config.observeFromTokens,
+			tail: config.tailTokens,
+		};
 	}
 	const compactLimit = Math.min(config.compactAtContextTokens, (config.compactWindowPercent / 100) * window);
 	const observeFloor = Math.min(
@@ -363,5 +406,6 @@ export function resolveLimits(config: Config, sessionModel?: { contextWindow?: n
 		(config.engageObserverPercent / 100) * window,
 		compactLimit,
 	);
-	return { compactLimit, observeFloor };
+	const tail = Math.min(config.tailTokens, (config.tailPercent / 100) * window, compactLimit);
+	return { compactLimit, observeFloor, tail };
 }

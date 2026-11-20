@@ -587,6 +587,12 @@ describe("registerStatusCommand — engagement floor display", () => {
 		expect(report).toContain("next observer: clock disengaged — engages at 38,400 tok (28,400 to go)");
 		// The context line shows the RESOLVED compact limit (min(150k, 75% × 128k) = 96k).
 		expect(report).toContain("context: ? / 96,000 tok");
+		// Task f144ad12: the resolved tail and margin sit alongside them, resolved the same way
+		// the flush resolves them. Unit [u1] is unobserved → blocking → the scan reserve is the
+		// 10k raw mass from its start to the tip; the percent term (10% × 128k = 12.8k) does not
+		// bind, so the margin shows the measured reserve. The tail's percent term (12.8k) binds
+		// below the 20k absolute.
+		expect(report).toContain("verbatim tail: 12,800 tok / imminence margin: 10,000 tok (resolved)");
 	});
 	it("shows the unit-based dispatch state once engaged (floor 0 — the legacy token countdown is dead)", async () => {
 		const { pi, commands } = makePi();

@@ -129,12 +129,14 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "poolTargetTokens": 10000,           // buffer drains back toward this after consolidation
     "consolidateAtPoolTokens": 20000,    // pool size that triggers a consolidation (200% of target)
     "compactAtContextTokens": 100000,    // tune per model
-    "tailTokens": 20000,                 // verbatim tail; snaps to a chunk boundary
+    "tailTokens": 20000,                 // verbatim tail absolute; effective tail = min(this, tailPercent% × window, compact limit)
+    "tailPercent": 10,                   // verbatim tail also as a % OF THE MODEL WINDOW (10 keeps today's 20k tail at the 200k reference window)
+    "imminenceMarginPercent": 10,        // eviction imminence margin cap as a % OF THE MODEL WINDOW (margin = min(branch-measured reserve, this% × window))
     "journeyTargetTokens": 1000,         // pushed JOURNEY.md size; compress oldest segments past this
     "observerConcurrency": 4,
     "evictObservedEntries": false,       // mid-cycle eviction of fully-observed oversized spans
     "evictionMinTokens": 5000,           // span size below which eviction is skipped
-    "evictionWindowTokens": 40000,       // only spans in the [tailTokens, evictionWindowTokens] depth band evict
+    "evictionWindowTokens": 40000,       // only spans in the [resolved tail, evictionWindowTokens] depth band evict
     "workerExtensions": [],              // extension paths workers load on top of --no-extensions (package-registered providers)
     "models": {
       "observer":     { "provider": "commandcode", "id": "deepseek/deepseek-v4.1-flash", "thinking": "low" },
@@ -237,29 +239,48 @@ boundary automatically:
 compactLimit  = min( compactAtContextTokens,  compactWindowPercent/100 × window )
 observeFloor = min( observeFromTokens,       engageObserverPercent/100 × window,
                      compactLimit )   ← clamp
+verbatim tail = min( tailTokens,             tailPercent/100 × window,
+                     compactLimit )   ← clamp
+imminence margin = min( scanReserve, imminenceMarginPercent/100 × window )
 ```
 
-- **Independent dials.** Both percents are OF THE MODEL WINDOW — you map the layers directly
-  against your own view of window size ("1M window → compact 75%, engage 30%"). They are NOT
-  chained through the compact limit; the consolidator is independent too (its clock is
+- **Independent dials.** All percents are OF THE MODEL WINDOW — you map the layers directly
+  against your own view of window size ("1M window → compact 75%, engage 30%, tail 10%"). They
+  are NOT chained through the compact limit; the consolidator is independent too (its clock is
   pool-denominated and has no window term).
-- **The clamp is the honest cost of independence:** since the dials are independent, you CAN set
-  `engageObserverPercent ≥ compactWindowPercent` and recreate the broken geometry — the floor
-  then silently clamps to the compact limit. The structural ordering guarantee
-  `observeFloor ≤ compactLimit ≤ compactWindowPercent%·window` therefore holds for every
-  config+model combination; no user value combination can invert it.
-- **Defaults need zero config** (75 / 30): on ≥ ~227k windows (262k, 1M) the 68k/150k absolutes
-  still dominate; on smaller windows the percents win earlier (a 128k model engages at 38.4k and
-  compacts at 96k). The 30% engage default keeps ENGAGEMENT before pi's emergency line
+- **The clamps are the honest cost of independence:** since the dials are independent, you CAN
+  set `engageObserverPercent ≥ compactWindowPercent` (the floor silently clamps to the compact
+  limit) or `tailPercent ≥ compactWindowPercent` with `tailTokens ≥ compactLimit` (the tail
+  EQUALS the compact limit — the tail target then spans the whole compactable budget). The
+  structural ordering guarantee `observeFloor ≤ compactLimit ≤ compactWindowPercent%·window ∧
+  tail ≤ compactLimit` therefore holds for every config+model combination; the inverted-dial
+  equality cases are accepted by design — if you go into config deliberately inverting handles,
+  that is your geometry.
+- **The imminence margin is measured, not just configured.** `scanReserve` is the raw mass the
+  next compaction cannot legally fold: from the oldest blocking unit's start (unobserved-under-
+  cap or in-flight) to the branch tip — the same bound the cutoff snap uses. When nothing
+  blocks, it is the region the next snap keeps (measured with the snap arithmetic, landing near
+  the resolved tail). The percent term caps it (uniform 0–100 metric); with a known window the
+  guard line `compactLimit − margin` can only reach zero when the blocking backlog genuinely
+  swallows the budget — and then eviction standing down is honest (the next compaction folds
+  everything rootward of the blocker immediately; evicting first is pure redundancy).
+- **Defaults need zero config** (75 / 30 / 10 / 10): on ≥ ~227k windows (262k, 1M) the
+  68k/150k absolutes still dominate and the tail/margin land exactly on today's 20k; on smaller
+  windows the percents win earlier (a 128k model engages at 38.4k, compacts at 96k and keeps a
+  12.8k tail; an 8k local compacts at 6k with an 800-token tail — the legacy fixed 20k tail
+  would have dwarfed the whole compactable budget and pinned eviction's guard negative). The
+  30% engage default keeps ENGAGEMENT before pi's emergency line
   (window − `reserveTokens`, default 16 384) down to ~23k windows, and a full chunk
   dispatched-and-committed down to ~38k.
-- **Unknown model/window** (e.g. some virtual models) → the configured absolute values only, no
-  clamp — ordering then relies on your config, exactly as before the percent dials existed.
+- **Unknown model/window** (e.g. some virtual models) → the configured absolute values only
+  (tail → `tailTokens`; margin → the measured reserve alone, no percent term), no clamp —
+  ordering then relies on your config, exactly as before the percent dials existed.
 
-**Honest limitation.** The absolute knobs (`tailTokens` 20k, `chunkTokens` 10k, pool targets) do
-not scale with the window. With the default percents the FULL pipeline (floor engaged + a chunk
-dispatched and committed) fits before pi's emergency line only on windows above ~38k; below ~23k
-even ENGAGEMENT lands after pi's line. Those are not supported targets for the full pipeline.
+**Honest limitation.** The remaining absolute knobs (`chunkTokens` 10k, pool targets,
+`evictionMinTokens`, `evictionWindowTokens`) do not scale with the window. With the default
+percents the FULL pipeline (floor engaged + a chunk dispatched and committed) fits before pi's
+emergency line only on windows above ~38k; below ~23k even ENGAGEMENT lands after pi's line.
+Those are not supported targets for the full pipeline.
 The survival fallback keeps them non-fatal: if a compaction fires while the rendered memory
 block is still empty (nothing observed yet), a pi-initiated compaction falls back to pi's own
 summary instead of an empty block, and a MANUAL compaction (`/compact`, `/om:compact`) is vetoed
@@ -276,15 +297,16 @@ chunk commits a `coversUpToId` watermark) rides verbatim — re-read at 0.1× ca
 every single request for the rest of the cycle. Mid-cycle eviction closes that gap **without a
 compaction and without any model call**: when a whole turn-span is (a) covered by a committed
 observation chunk, (b) oversized (`evictionMinTokens`), (c) OUTSIDE the verbatim-tail window
-(deeper than `tailTokens` from the branch tip), and (d) shallow (`evictionWindowTokens`), the
+(deeper than the resolved tail — `min(tailTokens, tailPercent% × window, compactLimit)` —
+from the branch tip), and (d) shallow (`evictionWindowTokens`), the
 orchestrator returns `context_edit` drafts (`replacement: null`) at the next actionable
 boundary and those entries simply stop appearing in projected context.
 
 **Cache economics.** An omission invalidates the provider cache prefix AT the omission point:
 the suffix behind it is re-read at full price ONE time on the next request, and every
 subsequent request saves 0.1× on the omitted bytes until compaction. The depth band makes that
-one-time cost an honest, flat-bounded figure: the omission point always sits between
-`tailTokens` and `evictionWindowTokens` tokens from the branch tip, so the re-read is bounded
+one-time cost an honest, flat-bounded figure: the omission point always sits between the
+resolved tail and `evictionWindowTokens` tokens from the branch tip, so the re-read is bounded
 by `evictionWindowTokens` plus the unobserved backlog — the shallow guard exists exactly so no
 omission ever forces a full-price re-read larger than the bytes it frees. Eviction is
 metadata-only: no `om.cost` entries, no compaction entry, no LLM involvement anywhere.
@@ -306,7 +328,8 @@ metadata-only: no `om.cost` entries, no compaction entry, no LLM involvement any
   representation without gaining the distilled one — absent from both. The safety guard anchors
   at the covering chunk's committed boundary (`coversUpToId`) — not the span end, which sits
   rootward of it in a multi-span slice — and requires the boundary to be an actual snap
-  candidate, measured with the same raw gauge the snap uses (`tailTokens` from the branch tip).
+  candidate, measured with the same raw gauge the snap uses (the resolved tail —
+  `min(tailTokens, tailPercent% × window, compactLimit)` — from the branch tip).
   The shallow `evictionWindowTokens` guard stays anchored at the span end, because the COST
   (the one-time suffix re-read) starts at the omission point.
 - Nothing is appended without pre-validation (targets still on the active branch and of an

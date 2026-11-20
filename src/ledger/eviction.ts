@@ -12,8 +12,9 @@
  * The invariant that makes this safe by construction — omitted-but-unobserved must never be
  * possible, and omitted-but-only-verbally-presented must never be possible either. Coverage is
  * therefore decided where the exact slice is known — observer commit — and candidates are
- * tracked in-process (`Runtime.pendingEvictions`); and the depth guards at flush time keep the
- * span OUTSIDE the verbatim-tail window (`tailTokens`): the observation pool reaches the model
+ * tracked in-process (`Runtime.pendingEvictions`); and the depth guards at flush time keep
+ * the span OUTSIDE the verbatim-tail window (the RESOLVED tail — resolveLimits' `tail`):
+ * the observation pool reaches the model
  * ONLY through a compaction summary (OM injects no context of its own), so a span whose
  * covering chunk sits in the tail would lose its raw representation without its distilled one
  * ever reaching the model — omitted in both representations. Never inferred from bare ledger
@@ -25,6 +26,7 @@
 
 import { estimateEntryTokens } from "../tokens.js";
 import { isObservationsRecordedEntry, type Entry } from "./types.js";
+import { scanUnitFlags } from "./partition.js";
 import {
 	entryIndexById,
 	findLastCompactionIndex,
@@ -157,7 +159,11 @@ export function evictableSpansInSlice(
 export type EvictionFlushInputs = {
 	/** Span raw-token total that must be reached before an omission is worth its read-back. */
 	minTokens: number;
-	/** Depth of the verbatim tail, measured at the covering chunk's boundary (safety anchor). */
+	/**
+	 * Depth of the verbatim tail, measured at the covering chunk's boundary (safety anchor).
+	 * The RESOLVED tail (resolveLimits' `tail`, window-relative) fed by the flush — the same
+	 * number the compaction snap targets, not the raw config absolute.
+	 */
 	tailTokens: number;
 	/** Max raw tokens allowed between the span's end and the branch tip (shallowness guard). */
 	windowTokens: number;
@@ -171,23 +177,70 @@ export type EvictionFlushInputs = {
 	 * fires on, or eviction's "compaction imminent" notion diverges from the actual trigger.
 	 */
 	compactLimit: number;
+	/**
+	 * The RESOLVED compaction-imminence margin, computed by the flush from the live branch
+	 * (scan reserve) + config (`imminenceMarginPercent`) + the session model's window —
+	 * see `resolveImminenceMargin`. `isCompactionImminent` stays pure: it subtracts this
+	 * number, it never derives it.
+	 */
+	imminenceMargin: number;
 };
 
 /**
- * Compaction-imminence margin (task 6090069b AC 5): the legacy value was 2 × chunkTokens
- * (2 × 10 000 default). chunkTokens no longer shapes anything behavioral under the canonical
- * unit partition, so this is a FIXED-CONSTANT placeholder — future: derive the reservation
- * from the flag scan (actual in-flight/unobserved unit sizes), never a config knob.
+ * The branch-measured scan reserve (owner ruling 2026-11-18 — the margin IS the
+ * reservation, the eviction.ts legacy comment's "derive from the flag scan" intent):
+ * the raw tokens from the OLDEST BLOCKING unit's start to the branch tip. "Blocking" is the
+ * compaction-cut sense (scanUnitFlags' `blocking` flag: unobserved-under-cap or in-flight) —
+ * geometrically identical to snapCutoff's legal-region bound, so this is exactly the mass
+ * the next compaction folds around helplessly, and the urgency question (headroom vs. that
+ * mass) reads directly off it. In-flight blockers are INCLUDED (their overlay feeds the
+ * scan) — an in-flight blocker's unit may commit during a compaction observer-wait and pull
+ * the cutoff deeper, so counting it is the conservative direction for eviction.
+ *
+ * Returns `undefined` when NOTHING blocks: there is no un-compactible backlog mass, and the
+ * reservation becomes the region the next snap will keep — the caller substitutes a tail
+ * measurement (`reserveTailMeasurement` in compaction-hook.ts, the same snap arithmetic).
  */
-const COMPACTION_IMMINENCE_MARGIN_TOKENS = 20_000;
+export function scanReserveTokens(branch: Entry[], inFlightUnitIds?: ReadonlySet<string>): number | undefined {
+	for (const flag of scanUnitFlags(branch, inFlightUnitIds)) {
+		if (flag.blocking) return rawTokensAfterIndex(branch, flag.unit.startIndex - 1);
+	}
+	return undefined;
+}
 
 /**
- * Compaction-imminence guard: within this distance of the compaction threshold, compaction is
- * imminent and will fold the tail anyway — evicting then is redundant metadata.
+ * Resolve the compaction-imminence margin (task f144ad12):
+ *
+ *   margin = min( scanReserve,  imminenceMarginPercent/100 × window )
+ *
+ * - `scanReserve`: the branch-measured reservation (see `scanReserveTokens`), with the
+ *   caller-substituted tail measurement when nothing blocks (the next snap's kept region).
+ * - the percent term is the uniform 0–100 dial: a percent OF THE CURRENT SESSION MODEL's
+ *   context window, validated in (0, 100] like every other percent.
+ *
+ * Unknown window → no percent term → the reserve alone. That is the conservative direction
+ * for eviction: a measured backlog fires the guard earlier (eviction stands down — honest:
+ * a compaction that folds everything rootward of the blocker makes eviction pure
+ * redundancy), and with no backlog the reservation is the tail region, the same shape the
+ * legacy fixed 20 000 had on large windows.
+ *
+ * Pure: takes the measured reserve as a number; the caller (the flush) does the branch scan.
+ */
+export function resolveImminenceMargin(scanReserve: number, marginPercent: number, window: number | undefined): number {
+	const percentTerm = window === undefined ? Number.POSITIVE_INFINITY : (marginPercent / 100) * window;
+	return Math.min(scanReserve, percentTerm);
+}
+
+/**
+ * Compaction-imminence guard: within the RESOLVED margin of the compaction threshold,
+ * compaction is imminent and will fold the tail anyway — evicting then is redundant metadata
+ * (and with a backlog, the next compaction folds everything rootward of the blocker
+ * immediately: the margin IS that reservation, so the guard stands down exactly when the
+ * un-compactible mass makes eviction pointless).
  */
 export function isCompactionImminent(inputs: EvictionFlushInputs): boolean {
 	if (inputs.contextTokens == null) return false;
-	return inputs.contextTokens >= inputs.compactLimit - COMPACTION_IMMINENCE_MARGIN_TOKENS;
+	return inputs.contextTokens >= inputs.compactLimit - inputs.imminenceMargin;
 }
 
 /**
