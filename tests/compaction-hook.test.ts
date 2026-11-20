@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 
-import { registerCompactionHook, boundaryTailProposal, canSkipObserverWait, coverageGapNoticeLines } from "../src/hooks/compaction-hook.js";
+import { registerCompactionHook, boundaryTailProposal, canSkipObserverWait, coverageGapNoticeLines, reserveTailMeasurement } from "../src/hooks/compaction-hook.js";
 import { Runtime } from "../src/runtime.js";
 import {
 	observation,
@@ -384,6 +384,30 @@ describe("boundary helpers", () => {
 
 		// Tail past raw-1 is ~30 (marker is non-source, so it weighs nothing): over the budget.
 		expect(boundaryTailProposal(branch, 20)).toBe("raw-2");
+	});
+
+	it("measures the no-blocker reservation with the snap arithmetic (QA: the fallback paths)", () => {
+		// A branch with no source entries has nothing to keep verbatim — /om:status runs this on
+		// any branch, and boundaryTailProposal would throw on exactly this shape.
+		expect(reserveTailMeasurement([], 20)).toBe(0);
+		expect(reserveTailMeasurement([om("raw-1", "only")], 20)).toBe(0);
+
+		// A source-bearing branch whose only unit end has no legal cut point after it: the snap
+		// cannot measure a tail, so the resolved target itself is the reservation.
+		const single = [rawMessage("raw-1", body), toolResultMessage("tool-1", body), om("tool-1", "single")];
+		expect(reserveTailMeasurement(single, 7)).toBe(7);
+
+		// A whole-branch legal region (every unit observed): the measured tail is the snap's kept
+		// region, not the target — 5 tokens selects the ~10-token boundary below raw-2.
+		const observed = [
+			rawMessage("raw-1", body),
+			om("raw-1", "one"),
+			rawMessage("raw-2", body),
+			om("raw-2", "two"),
+			rawMessage("raw-3", body),
+			om("raw-3", "three"),
+		];
+		expect(reserveTailMeasurement(observed, 5)).toBe(10);
 	});
 
 	it("waits whenever it cannot prove the snap stable", () => {
