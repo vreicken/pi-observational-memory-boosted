@@ -418,6 +418,53 @@ it("composes with a compaction draft in the same boundary, keeping the chained o
 		// Omission drafts never touch the continuation decision.
 		expect(result?.continue).toBeUndefined();
 	});
+
+	// Task 2640d952: the flush passes the blocker position through (from the same unit-flag
+	// scan + in-flight overlay the reserve reads), so the blocker-position guard closes the
+	// behind-the-blocker hole at flush time too. The 8k-window geometry: the pending span
+	// [u3, r3] sits behind the never-summarized turn 2 and its covering boundary clears the
+	// resolved 800-token tail (≈10k of filler after it), yet the next snap keeps turns 2–4
+	// verbatim and folds only turn 1's observation — the span must NOT flush.
+	it("passes the blocker position through: a span behind the blocking unit does not flush", () => {
+		const branch: TestEntry[] = [
+			rawMessage("u1", "prompt one"),
+			toolResultMessage("r1", GIANT),
+			observationsRecordedEntry("omA", { observations: [observation("2026-05-02T10:00:00")], coversUpToId: "r1" }),
+			rawMessage("u2", "prompt two"), // turn 2 NEVER summarized → the blocker
+			toolResultMessage("r2", GIANT),
+			rawMessage("u3", "prompt three"),
+			toolResultMessage("r3", "small"), // turn 3 observed — the pending span
+			observationsRecordedEntry("om3", { observations: [observation("2026-05-02T10:05:00")], coversUpToId: "r3" }),
+			rawMessage("u4", "prompt four"),
+			toolResultMessage("r4", GIANT), // ≈10k of filler tipward of the span
+			rawMessage("u5", "prompt five"),
+		];
+		const { runtime, turn, ctx } = makeHarness({
+			branch,
+			tailTokens: 800,
+			sessionModelContextWindow: 8_000,
+			liveTokens: 1_000, // below the guard line: compactLimit 6 000 − margin 800
+		});
+		runtime.config.evictionMinTokens = 1;
+		runtime.pendingEvictions.push({ entryIds: ["u3", "r3"], coversUpToId: "r3", tokens: 100 });
+
+		expect(turn[0](turnEvent(), ctx)).toBeUndefined();
+		expect(runtime.pendingEvictions).toHaveLength(0); // drained: the span just rides verbatim
+		expect(runtime.evictionRecords).toHaveLength(0);
+
+		// Positive control: the same flush DOES pass the turn-1 span, whose covering unit sits
+		// rootward of the blocker — the blocker-position guard is the discriminator.
+		const { runtime: rt2, turn: turn2, ctx: ctx2 } = makeHarness({
+			branch,
+			tailTokens: 800,
+			sessionModelContextWindow: 8_000,
+			liveTokens: 1_000,
+		});
+		rt2.config.evictionMinTokens = 1;
+		rt2.pendingEvictions.push({ entryIds: ["u1", "r1"], coversUpToId: "r1", tokens: 9000 });
+		const entries = turn2[0](turnEvent(), ctx2)?.entries ?? [];
+		expect(entries.map((entry) => (entry as { targetId?: string }).targetId)).toEqual(["u1", "r1"]);
+	});
 });
 
 

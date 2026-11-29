@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	blockingUnitStartIndex,
 	evictableSpansInSlice,
 	evictionRecordStats,
 	filterEvictableSpans,
@@ -245,6 +246,48 @@ describe("scanReserveTokens — the branch-measured reservation", () => {
 		// ...but an in-flight observer working it DOES block: its commit could un-exhaust the
 		// unit and pull the cutoff deeper — the reserve starts at u1 (~20k).
 		expect(scanReserveTokens(branch as never, new Set(["r1"]))).toBeGreaterThan(20_000);
+	});
+});
+
+describe("blockingUnitStartIndex — where the snap's legal cut region ends", () => {
+	// The same 1-observed + 1-blocking branch shape the scanReserveTokens tests use: the oldest
+	// blocking unit is [u2, r2], whose first source entry sits at branch index 3.
+	function backlogBranch(): TestEntry[] {
+		return [
+			rawMessage("u1", "turn one"),
+			toolResultMessage("r1", GIANT),
+			observationsRecordedEntry("om1", { observations: [observation("2026-05-02T09:00:00")], coversUpToId: "r1" }),
+			rawMessage("u2", "turn two"),
+			toolResultMessage("r2", GIANT),
+		];
+	}
+
+	it("returns the first blocking unit's startIndex — the position snapCutoff never cuts at-or-past", () => {
+		const branch = backlogBranch();
+		expect(blockingUnitStartIndex(branch as never)).toBe(3); // u2's index
+	});
+
+	it("returns undefined when nothing blocks (the consuming guard is inert)", () => {
+		const branch: TestEntry[] = [
+			rawMessage("u1", "turn one"),
+			toolResultMessage("r1", GIANT),
+			observationsRecordedEntry("om1", { observations: [observation("2026-05-02T09:00:00")], coversUpToId: "r1" }),
+		];
+		expect(blockingUnitStartIndex(branch as never)).toBeUndefined();
+	});
+
+	it("reads the same in-flight overlay the scan reserve reads: an overlaid exhausted unit blocks", () => {
+		// Exhausted [u1, r1] does NOT block on its own; with an in-flight observer overlaid it
+		// becomes the FIRST blocker and the position moves to branch index 0.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "turn one"),
+			toolResultMessage("r1", GIANT),
+			observationsPendingEntry("p1", { coversUpToId: "r1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			rawMessage("u2", "turn two"),
+			toolResultMessage("r2", GIANT),
+		];
+		expect(blockingUnitStartIndex(branch as never)).toBe(3); // u2, without the overlay
+		expect(blockingUnitStartIndex(branch as never, new Set(["r1"]))).toBe(0); // u1, with it
 	});
 });
 
@@ -630,6 +673,93 @@ describe("filterEvictableSpans", () => {
 		const kept = filterEvictableSpans(candidateBranch, [span(["u1", "r1"], candidateBranch, "r2")], BASE_INPUTS);
 		expect(kept).toHaveLength(1);
 		expect(kept[0].coversUpToId).toBe("r2");
+	});
+
+	// Task 2640d952 — the behind-the-blocker hole. Guard #7's tail-depth proxy answers "is
+	// there ≥ tailTokens of conversation after the covering boundary?" — which is NOT "will
+	// the next snap cut past it" whenever a blocking unit exists and its reserve exceeds the
+	// resolved tail: then every legal snap boundary keeps MORE than the tail target, the snap
+	// cuts at-or-rootward of the blocker, and a span tipward of the blocker whose boundary
+	// clears the tail window gets evicted while the snap keeps its raw verbatim and never
+	// folds its covering chunk (the fold only takes coverage strictly rootward of
+	// firstKeptEntryId, and firstKeptIndex ≤ blockerStartIndex always) — the span sits in
+	// NEITHER representation.
+	function behindBlockerBranch(fillAfterTurn3: string): TestEntry[] {
+		return [
+			rawMessage("u1", "prompt one"),
+			toolResultMessage("r1", GIANT), // turn 1 observed (omA committed)
+			observationsRecordedEntry("omA", { observations: [observation("2026-05-02T10:00:00")], coversUpToId: "r1" }),
+			rawMessage("u2", "prompt two"), // turn 2 NEVER summarized → the BLOCKER
+			toolResultMessage("r2", GIANT),
+			rawMessage("u3", "prompt three"),
+			toolResultMessage("r3", small), // turn 3 observed (om3 committed) — the pending span
+			observationsRecordedEntry("om3", { observations: [observation("2026-05-02T10:05:00")], coversUpToId: "r3" }),
+			rawMessage("u4", "prompt four"),
+			toolResultMessage("r4", fillAfterTurn3), // filler tipward of the span
+			rawMessage("u5", "prompt five"),
+		];
+	}
+
+	// The 8k-window geometry: resolved tail 800, ~10k of filler after turn 3 → guard #7's
+	// proxy passes (depth after r3 ≥ 800) while the next snap cannot cut past turn 2 and keeps
+	// turns 2–4 verbatim (≈20k, far above the target). Without the blocker-position guard the
+	// span [u3, r3] is evicted into neither representation.
+	it("rejects a span sitting behind the oldest blocking unit whose boundary clears the tail window (8k-window repro)", () => {
+		const branch = behindBlockerBranch(GIANT);
+		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, tailTokens: 800, windowTokens: 100_000 };
+
+		// Prove the geometry first: the snap cuts AT the blocker and folds only turn 1's
+		// observation — turn 3's om3 is excluded, so an evicted turn 3 would be in neither
+		// representation.
+		const snap = snapCutoff(branch, "u5", 800);
+		expect(snap.firstKeptId).toBe("u2");
+		const projection = buildCompactionProjection(branch, "u2");
+		expect(projection.observations.map((o) => o.content)).toEqual(["Observation 2026-05-02T10:00:00"]);
+
+		// Guard #7 alone would keep the span (≈10k of tail after r3 ≥ the 800 target); the
+		// blocker-position guard is what rejects it.
+		expect(blockingUnitStartIndex(branch as never)).toBe(3);
+		expect(filterEvictableSpans(
+			branch,
+			[span(["u3", "r3"], branch, "r3")],
+			{ ...inputs, blockerStartIndex: 3 },
+		)).toEqual([]);
+		// Inertness control: the same branch WITHOUT the blocker position still evicts (the
+		// rejection is the new guard's doing, not some other check).
+		expect(filterEvictableSpans(
+			branch,
+			[span(["u3", "r3"], branch, "r3")],
+			{ ...inputs, blockerStartIndex: undefined },
+		)).toHaveLength(1);
+	});
+
+	// The same hole on a 1M window: tail = min(20k absolute, 10% × 1M) = 20 000, and the
+	// filler tipward of the span crosses it (≈21k ≥ 20k). The buggy guard fires; the correct
+	// guard refuses — the blocking backlog (turns 2–4 ≈ 31k) is larger than the tail.
+	it("rejects the same span on the 1M-window narrow band (tail 20k, filler tipward of the span crossing it)", () => {
+		const branch = behindBlockerBranch("z".repeat(84_000)); // ≈21k of filler
+		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, tailTokens: 20_000, windowTokens: 100_000 };
+
+		expect(blockingUnitStartIndex(branch as never)).toBe(3);
+		expect(filterEvictableSpans(
+			branch,
+			[span(["u3", "r3"], branch, "r3")],
+			{ ...inputs, blockerStartIndex: 3 },
+		)).toEqual([]);
+	});
+
+	// Positive control on the SAME branch: the turn-1 span's covering chunk sits rootward of
+	// the blocker's start (r1's index < u2's index), so the guard is inert there and the span
+	// stays evictable — the blocker position discriminates position, not spans in general.
+	it("keeps a span whose covering unit sits rootward of the oldest blocking unit's start (positive control)", () => {
+		const branch = behindBlockerBranch(GIANT);
+		const kept = filterEvictableSpans(
+			branch,
+			[span(["u1", "r1"], branch, "r1")],
+			{ ...BASE_INPUTS, tailTokens: 800, windowTokens: 100_000, blockerStartIndex: 3 },
+		);
+		expect(kept).toHaveLength(1);
+		expect(kept[0].entryIds).toEqual(["u1", "r1"]);
 	});
 
 	it(": nothing evicts when the band is empty (tail window deeper than the shallow window)", () => {

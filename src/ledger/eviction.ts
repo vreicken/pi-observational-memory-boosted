@@ -184,6 +184,16 @@ export type EvictionFlushInputs = {
 	 * number, it never derives it.
 	 */
 	imminenceMargin: number;
+	/**
+	 * Branch index of the OLDEST blocking unit's first source entry — `blockingUnitStartIndex`,
+	 * read from the SAME `scanUnitFlags` walk (+ in-flight overlay) the compaction snap's legal
+	 * region is bounded by — fed by the flush. `undefined` = nothing blocks → the
+	 * blocker-position guard is inert (the tail-depth check's own no-blocker proof holds on its
+	 * own). Optional so direct callers without a unit scan stay on the pre-blocker behavior.
+	 * Never derived from `imminenceMargin` — under the percent-cap formula the margin is
+	 * smaller than the scan reserve, and reusing it here would reopen the defect band.
+	 */
+	blockerStartIndex?: number;
 };
 
 /**
@@ -204,6 +214,23 @@ export type EvictionFlushInputs = {
 export function scanReserveTokens(branch: Entry[], inFlightUnitIds?: ReadonlySet<string>): number | undefined {
 	for (const flag of scanUnitFlags(branch, inFlightUnitIds)) {
 		if (flag.blocking) return rawTokensAfterIndex(branch, flag.unit.startIndex - 1);
+	}
+	return undefined;
+}
+
+/**
+ * Branch index of the OLDEST BLOCKING unit's first source entry — the exact position where
+ * `snapCutoff`'s legal cut region ends (its `boundOrdinal`): the snap never cuts at-or-past
+ * this unit's start. Reads the SAME `scanUnitFlags` walk (+ the caller's in-flight overlay)
+ * `scanReserveTokens` does — a sibling helper so the two cannot drift; running both scans per
+ * flush is fine (pure, deterministic, O(n)). `scanReserveTokens`'s own signature is untouched.
+ *
+ * Returns `undefined` when NOTHING blocks: there is no unit the snap must keep verbatim, and
+ * the eviction guard that consumes this position is inert.
+ */
+export function blockingUnitStartIndex(branch: Entry[], inFlightUnitIds?: ReadonlySet<string>): number | undefined {
+	for (const flag of scanUnitFlags(branch, inFlightUnitIds)) {
+		if (flag.blocking) return flag.unit.startIndex;
 	}
 	return undefined;
 }
@@ -380,6 +407,35 @@ export function filterEvictableSpans(
 		if (coversIndex === undefined) continue;
 		if (!coveringBoundaryIsSnapCandidate(branch, coversIndex)) continue;
 		if (rawTokensAfterIndex(branch, coversIndex) < inputs.tailTokens) continue;
+
+		// Blocker-position guard (task 2640d952 — owner-approved Option A). The tail-depth check
+		// above is a PROXY for "the next snap will cut past the covering boundary" — sound when
+		// nothing blocks (every legal boundary's tail then beats the covering boundary's), but
+		// broken exactly when a blocking unit exists and its reserve exceeds the resolved tail:
+		// then EVERY legal snap boundary keeps more than the tail target, the snap cuts
+		// at-or-rootward of the blocker, and a span whose covering chunk sits at-or-tipward of
+		// the blocker's start passes the proxy while the snap would keep it verbatim — the
+		// covering chunk's observation never folds (the fold includes only coverage strictly
+		// rootward of firstKeptEntryId, and firstKeptIndex ≤ blockerStartIndex always) and the
+		// omitted raw is gone: the span sits in NEITHER representation. So restate the snap's
+		// own rule here, reading the same `scanUnitFlags` walk (+ in-flight overlay) the snap
+		// reads (`blockerStartIndex` in the inputs): the snap never cuts at-or-past the oldest
+		// blocking unit, so eviction never deletes raw whose covering chunk sits at-or-tipward
+		// of that unit's start.
+		//
+		// In-flight conservatism (documented on the guard): an in-flight blocker may commit
+		// during a compaction observer-wait and pull the snap's legal region deeper, so
+		// rejecting the span can skip an eviction that might have become legal later — skipping
+		// is the safe (never-omit) direction.
+		//
+		// Blocker at branch HEAD (blockerStartIndex 0): snapCutoff has no legal candidate and
+		// falls back to pi's proposal / the boundary-tail estimate, which cuts ≈ tailTokens
+		// from the tip and would fold spans there safely. The guard still stands down for every
+		// span while the oldest unit blocks — a deliberate conservative over-stand-down (the
+		// never-omit direction); the fallback's inputs exist only inside the compaction hook
+		// and are deliberately NOT modelled here (duplicating them is the drift this design
+		// consolidates away).
+		if (inputs.blockerStartIndex !== undefined && coversIndex >= inputs.blockerStartIndex) continue;
 
 		// Under the last compaction's cutoff everything was already folded into the summary:
 		// omitting those entries is redundant metadata. Keep the span only when all its members

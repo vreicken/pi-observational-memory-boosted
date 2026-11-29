@@ -24,7 +24,7 @@ import type {
 	TurnEndEvent,
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { confirmedEvictionSpans, filterEvictableSpans, omissionTargetIds, rawTokensSinceLastCompaction, resolveImminenceMargin, scanReserveTokens, spanEvictionDrafts, type EvictionSpan, type Entry } from "../ledger/index.js";
+import { blockingUnitStartIndex, confirmedEvictionSpans, filterEvictableSpans, omissionTargetIds, rawTokensSinceLastCompaction, resolveImminenceMargin, scanReserveTokens, spanEvictionDrafts, type EvictionSpan, type Entry } from "../ledger/index.js";
 import { resolveLimits, sessionContextWindow } from "../config.js";
 import type { Runtime } from "../runtime.js";
 import { reserveTailMeasurement } from "./compaction-hook.js";
@@ -74,6 +74,11 @@ export function evaluateEvictionFlush(
 	const inFlightUnitIds = runtime.inFlightObserverUnitIds();
 	const scanReserve = scanReserveTokens(branch, inFlightUnitIds) ?? reserveTailMeasurement(branch, resolvedTail);
 	const imminenceMargin = resolveImminenceMargin(scanReserve, runtime.config.imminenceMarginPercent, window);
+	// The blocker position comes from the SAME scan family as the reserve (the unit flag scan
+	// with the same in-flight overlay) — never from the margin: under the percent-cap formula
+	// the margin is smaller than the reserve, and reusing it would reopen the defect band
+	// (task 2640d952). `undefined` (nothing blocks) leaves the guard inert.
+	const blockerStartIndex = blockingUnitStartIndex(branch, inFlightUnitIds);
 	const spans = filterEvictableSpans(branch, pending, {
 		minTokens: runtime.config.evictionMinTokens,
 		tailTokens: resolvedTail,
@@ -81,6 +86,7 @@ export function evaluateEvictionFlush(
 		contextTokens,
 		compactLimit,
 		imminenceMargin,
+		blockerStartIndex,
 	});
 
 	const drafts = spans.flatMap(spanEvictionDrafts);
