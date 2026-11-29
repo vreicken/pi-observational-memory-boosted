@@ -106,6 +106,7 @@ function makeEnv(opts: {
 	thinkingLevel?: string;
 	observeFromTokens?: number;
 	observerConcurrency?: number;
+	dispatchBatchTokens?: number;
 	workerExtensions?: string[];
 	masterCwd?: string;
 	fireInitialEvent?: boolean;
@@ -116,6 +117,7 @@ function makeEnv(opts: {
 	runtime.config.passive = false;
 	runtime.config.observeFromTokens = opts.observeFromTokens ?? 0;
 	runtime.config.observerConcurrency = opts.observerConcurrency ?? 4;
+	if (opts.dispatchBatchTokens !== undefined) runtime.config.dispatchBatchTokens = opts.dispatchBatchTokens;
 	if (opts.workerExtensions) runtime.config.workerExtensions = opts.workerExtensions;
 	runtime.masterCwd = opts.masterCwd ?? "";
 
@@ -179,12 +181,25 @@ beforeEach(() => {
 	vi.mocked(readWorkerCost).mockReturnValue(undefined);
 });
 
-/** The fenced chunk text inside a spawn's piped stdin payload. */
+/** The raw piped stdin payload of one spawn (fence labels included). */
+function stdinOf(call: number): string {
+	return String((vi.mocked(spawnWorker).mock.calls[call][0] as { stdin: string }).stdin);
+}
+
+/** The fenced chunk text inside a spawn's piped stdin payload (the FIRST fence). */
 function chunkTextOf(call: number): string {
+	return batchChunkTextsOf(call)[0];
+}
+
+/** Every per-unit fenced chunk inside a spawn's piped stdin payload, in payload order — a
+ * single-unit run yields one, a dispatch batch yields one per contained unit. */
+function batchChunkTextsOf(call: number): string[] {
 	const stdin = String((vi.mocked(spawnWorker).mock.calls[call][0] as { stdin: string }).stdin);
-	const match = stdin.match(/===== BEGIN CONVERSATION CHUNK[^\n]*\n([\s\S]*?)\n===== END CONVERSATION CHUNK/);
-	if (!match) throw new Error(`no fenced chunk in stdin: ${stdin.slice(0, 200)}`);
-	return match[1];
+	const matches = [
+		...stdin.matchAll(/===== BEGIN CONVERSATION CHUNK[^\n]*\n([\s\S]*?)\n===== END CONVERSATION CHUNK/g),
+	];
+	if (matches.length === 0) throw new Error(`no fenced chunk in stdin: ${stdin.slice(0, 200)}`);
+	return matches.map((m) => m[1]);
 }
 
 describe("AC 9(a) — the batch-poisoning shape is dead: observed units are never re-dispatched", () => {
@@ -203,51 +218,69 @@ describe("AC 9(a) — the batch-poisoning shape is dead: observed units are neve
 	});
 });
 
-describe("AC 9(b) — the owner's sequence", () => {
-	it("5,6,7,8 first event; 5,8,9 second; 5,10,11,12 third (unit 5 retried alongside NEW units only)", async () => {
+describe("AC 9(b) — the owner's sequence, re-based on whole-list batch dispatch (task 59dcd1f8)", () => {
+	it("5–8 first event as ONE batch; the batch result lands per-unit; only u5 retries alongside the NEW unit 9", async () => {
 		// Units 1–4 are ancient history (observed); 5–8 are fresh at the first event. Units
 		// 9 and later ARRIVE at their boundary events (the branch grows between events).
 		const branch = unitBranch(8, { observed: [1, 2, 3, 4] });
 		const env = makeEnv({ branch, model: { provider: "sess", id: "sess-model" } });
 
-		// Event 1: concurrency 4 → exactly 5,6,7,8, oldest-first.
-		expect(spawnWorker).toHaveBeenCalledTimes(4);
-		expect(chunkTextOf(0)).toContain("turn u5");
-		expect(chunkTextOf(1)).toContain("turn u6");
-		expect(chunkTextOf(2)).toContain("turn u7");
-		expect(chunkTextOf(3)).toContain("turn u8");
+		// Event 1: 5–8 are contiguous, same tier, all under the default batch budget →
+		// ONE batch run over the whole range, oldest-first, frontier included.
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		const batchChunk = batchChunkTextsOf(0).join("\n");
+		for (const n of [5, 6, 7, 8]) {
+			expect(batchChunk).toContain(`turn u${n}`);
+			expect(batchChunk).toContain(`[Source entry id: t${n}]`);
+			expect(batchChunk).toContain(`[Source entry id: u${n}]`);
+		}
+		// Per-unit fences: each unit keeps its own BEGIN/END markers, in order.
+		const batchStdin = stdinOf(0);
+		expect(batchStdin).toContain("BEGIN CONVERSATION CHUNK 1 OF 4");
+		expect(batchStdin).toContain("BEGIN CONVERSATION CHUNK 4 OF 4");
+		expect(batchStdin).not.toContain("BEGIN CONVERSATION CHUNK 5");
 
-		// Results: u5 empty (+0), u6/u7 recorded, u8 empty. FIFO order matches spawn order.
-		env.resultQueue = [{ observations: [] }, { observations: [observation("2026-05-02T10:05:00")] }, { observations: [observation("2026-05-02T10:05:01")] }, { observations: [] }];
+		// Whole-list commit: ONE observation from the batch run → EVERY contained unit's
+		// canonical end id gets a recorded marker carrying the FULL list (AC 6). The fold's
+		// first-valid-record-wins keeps the pool at one copy per observation.
+		env.resultQueue = [{ observations: [observation("2026-05-02T10:05:00")] }];
 		await env.settle();
 		const recorded = env.appended.filter((a) => a.customType === "om.observations.recorded");
-		expect(recorded.map((r) => (r.data as { coversUpToId: string }).coversUpToId)).toEqual(["t6", "t7"]);
+		expect(recorded.map((r) => (r.data as { coversUpToId: string }).coversUpToId)).toEqual(["t5", "t6", "t7", "t8"]);
+		for (const record of recorded) {
+			expect((record.data as { observations: unknown[] }).observations).toHaveLength(1);
+		}
 
-		// Unit 9 arrives at the second boundary event.
+		// Unit 9 arrives at the second boundary event. Units 5–8 are all observed now —
+		// the next event dispatches ONLY the new unit (observed units are never re-dispatched).
 		branch.push(...unitEntries(9));
-
-		// Event 2: the two failed units retry OLDEST-FIRST alongside the NEW unit 9 — never
-		// the observed 6/7 (no exceptions).
 		env.event();
-		expect(spawnWorker).toHaveBeenCalledTimes(7);
-		expect(chunkTextOf(4)).toContain("turn u5");
-		expect(chunkTextOf(5)).toContain("turn u8");
-		expect(chunkTextOf(6)).toContain("turn u9");
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		expect(chunkTextOf(1)).toContain("turn u9");
+		expect(chunkTextOf(1)).not.toContain("turn u5");
+	});
 
-		// u5 fails again (+0); u8 and u9 record now.
-		env.resultQueue = [{ observations: [] }, { observations: [observation("2026-05-02T10:06:00")] }, { observations: [observation("2026-05-02T10:06:01")] }];
+	it("a batch run yielding ZERO observations gives every contained unit an empty-attempt marker (AC 6)", async () => {
+		const branch = unitBranch(3);
+		const env = makeEnv({ branch, model: { provider: "sess", id: "sess-model" } });
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		env.resultQueue = [{ observations: [] }];
 		await env.settle();
 
-		// Units 10–12 arrive at the third boundary event.
-		branch.push(...unitEntries(10), ...unitEntries(11), ...unitEntries(12));
+		const pendings = env.appended.filter((a) => a.customType === "om.observations.pending");
+		expect(pendings.map((p) => (p.data as { coversUpToId: string }).coversUpToId)).toEqual(["t1", "t2", "t3"]);
+		for (const pending of pendings) {
+			expect(pending.data).toEqual({ coversUpToId: expect.any(String), outcome: "empty", primaryAttempts: 1, fallbackAttempts: 0 });
+		}
+	});
 
-		// Event 3: only u5 (still failing) + the new 10,11,12. u8 is observed now — gone.
+	it("3-unit batch with ≥1 observation → none of the three re-dispatched at the next boundary (AC 6)", async () => {
+		const branch = unitBranch(3);
+		const env = makeEnv({ branch, model: { provider: "sess", id: "sess-model" } });
+		env.resultQueue = [{ observations: [observation("2026-05-02T10:05:00")] }];
+		await env.settle();
 		env.event();
-		expect(spawnWorker).toHaveBeenCalledTimes(11);
-		expect(chunkTextOf(7)).toContain("turn u5");
-		expect(chunkTextOf(8)).toContain("turn u10");
-		expect(chunkTextOf(9)).toContain("turn u11");
-		expect(chunkTextOf(10)).toContain("turn u12");
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -372,27 +405,42 @@ describe("hunter loop mechanics", () => {
 	it("in-flight units are skipped; after settling they retry", async () => {
 		const env = makeEnv({ branch: unitBranch(2), observerConcurrency: 4, fireInitialEvent: false });
 		env.event();
-		expect(spawnWorker).toHaveBeenCalledTimes(2);
-		// Same event again with the spawns still in flight: no duplicates.
+		// Both units are contiguous and under the batch budget → ONE batch run covers both,
+		// and the in-flight map lists BOTH unit ids (AC 9).
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		expect([...env.runtime.observersInFlight.values()][0].unitIds).toEqual(["t1", "t2"]);
+		// Same event again with the batch still in flight: no duplicates.
 		env.event();
-		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
 
-		env.resultQueue = [{ observations: [] }, { observations: [] }];
+		env.resultQueue = [{ observations: [] }];
 		await env.settle();
 		env.event();
-		// Both failed → both retry.
-		expect(spawnWorker).toHaveBeenCalledTimes(4);
+		// Both units failed (zero-observation batch → an empty marker per unit) → they retry
+		// together as one batch again.
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
 	});
 
-	it("concurrency bounds the spawns per event; verbatim-tier units still record beyond the cap", async () => {
+	it("concurrency bounds the RUNS (batches) per event; verbatim-tier units still record beyond the cap", async () => {
 		const branch = unitBranch(6);
 		// A tiny (under the verbatim threshold) settled unit after the big ones, so the
 		// verbatim path is exercised after the spawn slots run out.
 		branch.push(rawMessage("u-tiny", "yep"), toolResultMessage("t-tiny", "ok"));
-		const env = makeEnv({ branch, observerConcurrency: 2, fireInitialEvent: false });
+		// A ~300-token batch budget closes each batch at the overshoot of its second unit
+		// (~227 tok serialized each), so the 6 units form 3 two-unit batches; concurrency 2
+		// dispatches the first two RUNS and the third batch waits for the next boundary.
+		const env = makeEnv({ branch, observerConcurrency: 2, dispatchBatchTokens: 300, fireInitialEvent: false });
 		env.event();
 
 		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		const batch1 = batchChunkTextsOf(0).join("\n");
+		expect(batch1).toContain("turn u1");
+		expect(batch1).toContain("turn u2");
+		expect(batch1).not.toContain("turn u3");
+		const batch2 = batchChunkTextsOf(1).join("\n");
+		expect(batch2).toContain("turn u3");
+		expect(batch2).toContain("turn u4");
+		expect(batch2).not.toContain("turn u5");
 		const verbatim = env.appended.filter((a) => a.customType === "om.observations.recorded");
 		expect(verbatim).toHaveLength(1);
 		expect((verbatim[0].data as { coversUpToId: string }).coversUpToId).toBe("t-tiny");
@@ -524,7 +572,12 @@ describe("AC 8 — the partition is config-immune: no config knob moves unit bou
 		};
 		const tiny = slicesFor(1);
 		const huge = slicesFor(1_000_000);
-		expect(tiny).toHaveLength(3); // units 3, 4, 5 — selection is kind-derived, never budget-derived
+		// Selection is kind-derived, never budget-derived: the same three dispatchable units
+		// (3, 4, 5) compose into ONE batch under both settings — chunkTokens moves nothing.
+		expect(tiny).toHaveLength(1);
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u3");
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u4");
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u5");
 		expect(huge).toEqual(tiny);
 	});
 });
@@ -555,32 +608,58 @@ describe("AC 11 — payload assembly via the canonical serializer over the unit'
 	});
 });
 
-describe("lookahead borrow — concurrent k / k+1 dispatch (task e7301ed3 AC 5/6)", () => {
-	// Unit k = [user u1, toolResult t1] (ends on an uninterpreted result); unit k+1 =
-	// [user u2, assistant a2 (the assessment), toolResult t2]. Both settle in one event and
-	// dispatch CONCURRENTLY: k's payload borrows a2's assessment, k+1's payload is its own.
-	function borrowBranch(): TestEntry[] {
+describe("lookahead borrow — solo dispatch (task e7301ed3 AC 5/6) and batch seams (task 59dcd1f8 AC 11)", () => {
+	// Unit k = [user u1, toolResult t1] (ends on an uninterpreted result). Its borrow source
+	// is the NEXT canonical unit's first assistant assessment.
+	function assessmentEntry(id: string): TestEntry {
+		return rawMessage(id, "", {
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "the result checked out; the flag was set" },
+					{ type: "text", text: "moving on" },
+				],
+			},
+		});
+	}
+
+	/**
+	 * Solo-borrow branch: k = [u1, t1]; between k and k+1 sits an OBSERVED unit holding an
+	 * assistant entry (the gap keeps k and k+1 in different batches → k dispatches alone and
+	 * borrows); k+1 = [u2, a2, t2] ends the branch.
+	 */
+	function soloBorrowBranch(): TestEntry[] {
 		return [
 			opener("u1"),
 			toolResultMessage("t1", "result 1"),
-			opener("u2"),
-			rawMessage("a2", "", {
-				message: {
-					role: "assistant",
-					content: [
-						{ type: "thinking", thinking: "the result checked out; the flag was set" },
-						{ type: "text", text: "moving on" },
-					],
-				},
+			opener("u-obs"),
+			assessmentEntry("a-obs"),
+			observationsRecordedEntry("om-obs", {
+				observations: [observation("2026-05-02T10:00:00")],
+				coversUpToId: "a-obs",
 			}),
+			opener("u2"),
+			assessmentEntry("a2"),
 			toolResultMessage("t2", "result 2"),
 		];
 	}
 
-	it("unit k's payload carries the borrowed assessment; unit k+1's stays self-contained; markers stay per-unit", async () => {
-		const env = makeEnv({ branch: borrowBranch(), observerConcurrency: 4, fireInitialEvent: false });
+	/** Adjacent-units shape: k = [u1, t1]; k+1 = [u2, a2, t2] — no gap, so one event batches them. */
+	function adjacentUnitsBranch(): TestEntry[] {
+		return [
+			opener("u1"),
+			toolResultMessage("t1", "result 1"),
+			opener("u2"),
+			assessmentEntry("a2"),
+			toolResultMessage("t2", "result 2"),
+		];
+	}
+
+	it("a unit dispatched ALONE borrows the next unit's assessment; the borrowed-from unit's payload stays self-contained", async () => {
+		const env = makeEnv({ branch: soloBorrowBranch(), observerConcurrency: 4, fireInitialEvent: false });
 		env.event();
-		// Both units dispatched in the SAME event — no waiting on each other.
+		// The observed unit is a contiguity gap: k and k+1 dispatch as separate solo runs in
+		// the SAME event — no waiting on each other.
 		expect(spawnWorker).toHaveBeenCalledTimes(2);
 
 		// Unit k: own entries + the visibly labelled borrow of the next unit's assessment.
@@ -591,9 +670,9 @@ describe("lookahead borrow — concurrent k / k+1 dispatch (task e7301ed3 AC 5/6
 		expect(chunkK).toContain("] (ok)");
 		expect(chunkK).toContain("[Borrowed from next unit — assistant assessment @ ");
 		expect(chunkK).toContain("[thinking: the result checked out; the flag was set]");
-		// The borrow is a LABELLED view of k+1, not k+1's payload: no other k+1 content leaks.
+		// The borrow is a LABELLED view of the next unit, not its payload: no other content leaks.
+		expect(chunkK).not.toContain("turn u-obs");
 		expect(chunkK).not.toContain("turn u2");
-		expect(chunkK).not.toContain("[Source entry id: t2]");
 
 		// Unit k+1: its own entries only, no borrow (there is no k+2).
 		const chunkK1 = chunkTextOf(1);
@@ -611,8 +690,62 @@ describe("lookahead borrow — concurrent k / k+1 dispatch (task e7301ed3 AC 5/6
 		expect(pendings.map((p) => (p.data as { coversUpToId: string }).coversUpToId).sort()).toEqual(["t1", "t2"]);
 	});
 
+	it("interior units of a batch NEVER borrow (their next unit is in the batch)", async () => {
+		const env = makeEnv({ branch: adjacentUnitsBranch(), observerConcurrency: 4, fireInitialEvent: false });
+		env.event();
+		// Adjacent units → ONE batch run (task 59dcd1f8), not two concurrent dispatches.
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+
+		// Interior seam (k): the borrowed-from unit (k+1) is INSIDE the batch — its assessment
+		// is present in-order (in the batch's NEXT fence), so no borrow block is appended.
+		const chunkK = chunkTextOf(0);
+		expect(chunkK).toContain("turn u1");
+		expect(chunkK).toContain("[Source entry id: t1]");
+		expect(chunkK).not.toContain("Borrowed from next unit");
+		expect(chunkK).not.toContain("turn u2");
+
+		// The batch's LAST unit (k+1): there is no unit after it → no borrow either; its own
+		// fence holds its own assessment block (in-order, never a borrowed copy).
+		const chunkK1 = batchChunkTextsOf(0)[1];
+		expect(chunkK1).toContain("turn u2");
+		expect(chunkK1).toContain("[Source entry id: t2]");
+		expect(chunkK1).toContain("[thinking: the result checked out; the flag was set]");
+		expect(chunkK1).not.toContain("Borrowed from next unit");
+		expect(chunkK1).not.toContain("turn u1");
+		expect(chunkK1).not.toContain("[Source entry id: t1]");
+	});
+
+	it("a batch's LAST unit borrows from the next canonical unit OUTSIDE the batch", async () => {
+		// The observed gap unit between the batched pair and the borrow source forces the batch
+		// to close at the pair: units 1–2 batch together, unit 3 (after the gap) dispatches solo.
+		const branch: TestEntry[] = [
+			...adjacentUnitsBranch(),
+			opener("u-obs"),
+			assessmentEntry("a-obs"),
+			observationsRecordedEntry("om-obs", {
+				observations: [observation("2026-05-02T10:00:00")],
+				coversUpToId: "a-obs",
+			}),
+			opener("u3"),
+			toolResultMessage("t3", "result 3"),
+		];
+		const env = makeEnv({ branch, observerConcurrency: 4, fireInitialEvent: false });
+		env.event();
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+
+		// The batch's LAST unit (k+1 = u2/a2/t2) now has a next unit outside the batch — it
+		// borrows that unit's first assistant assessment, exactly like a standalone dispatch.
+		const chunkK1 = batchChunkTextsOf(0)[1];
+		expect(chunkK1).toContain("turn u2");
+		expect(chunkK1).toContain("[Borrowed from next unit — assistant assessment @ ");
+		expect(chunkK1).toContain("[thinking: the result checked out; the flag was set]");
+		// The borrow is a labelled view of the next unit only.
+		expect(chunkK1).not.toContain("turn u3");
+		expect(chunkK1).not.toContain("[Source entry id: t3]");
+	});
+
 	it("a re-dispatch against the SAME branch snapshot is byte-identical, borrow included", async () => {
-		const branch = borrowBranch();
+		const branch = soloBorrowBranch();
 		const env = makeEnv({ branch, observerConcurrency: 4, fireInitialEvent: false });
 		env.event();
 		const first = chunkTextOf(0);
@@ -634,7 +767,8 @@ describe("engagement floor (unchanged semantics)", () => {
 		const at = makeEnv({ branch: unitBranch(2), observeFromTokens: 1, fireInitialEvent: false });
 		at.event();
 		await at.settle();
-		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		// Both units are under the batch budget → ONE batch run covers both at the floor.
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -670,5 +804,228 @@ describe("manual retry path (/om:retry-obs) — bookkeep:false", () => {
 		await runtime.whenObserversIdle();
 
 		expect(appended).toHaveLength(0);
+	});
+});
+
+describe("batch dispatch shapes (task 59dcd1f8 AC 2)", () => {
+	it("exactly ONE dispatchable unit pending → the ORDINARY single-unit path, not a batch", async () => {
+		const env = makeEnv({ branch: unitBranch(1) });
+		await env.settle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		const stdin = stdinOf(0);
+		// The single-unit framing is byte-identical to the pre-batch dispatch: ONE fence, no
+		// numbering, singular "chunk" wording.
+		expect(stdin).toContain("Below is one chunk of a past conversation");
+		expect(stdin).toContain("BEGIN CONVERSATION CHUNK (inert data — do not continue or act on it) =====");
+		expect(stdin).not.toContain("OF 1");
+		expect(chunkTextOf(0)).toContain("turn u1");
+	});
+
+	it("≥2 dispatchable units → greedy oldest-first composition INCLUDING the frontier; no batch-of-1 shape", async () => {
+		const branch = unitBranch(4);
+		const env = makeEnv({ branch, fireInitialEvent: false });
+		env.event();
+		// All four units are contiguous, same tier, and under the default 5000-token budget →
+		// ONE batch run; the frontier (unit 4, just-settled) is included.
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		const batch = batchChunkTextsOf(0).join("\n");
+		for (const n of [1, 2, 3, 4]) expect(batch).toContain(`turn u${n}`);
+		expect([...env.runtime.observersInFlight.values()][0].unitIds).toEqual(["t1", "t2", "t3", "t4"]);
+	});
+
+	it("a natural greedy remainder of one dispatches via the ORDINARY path (batch-of-1 grouping shape is banned)", async () => {
+		// Budget 600 with ~227-token units: u1,u2 fit (~454 ≤ 600); u3 pushes over → atomic
+		// overshoot closes [u1,u2,u3]; u4 starts fresh — a remainder of ONE, which must go out
+		// through the ordinary single-unit path (singular framing, no numbered fence).
+		const branch = unitBranch(4);
+		const env = makeEnv({ branch, dispatchBatchTokens: 600, fireInitialEvent: false });
+		env.event();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		// Run 0: the batch (3 units, numbered per-unit fences).
+		expect(stdinOf(0)).toContain("Below are 3 chunks of a past conversation");
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u3");
+		expect(batchChunkTextsOf(0).join("\n")).not.toContain("turn u4");
+		// Run 1: the remainder of one — the ordinary single-unit framing, not a batch of 1.
+		expect(stdinOf(1)).toContain("Below is one chunk of a past conversation");
+		expect(stdinOf(1)).not.toContain("OF 1");
+		expect(chunkTextOf(1)).toContain("turn u4");
+		expect(chunkTextOf(1)).not.toContain("turn u1");
+	});
+
+	it("a MONSTER unit (own serialized estimate over the budget) dispatches as its own run; the rest batch", async () => {
+		// u3 carries ~2500 serialized tokens over a 300-token budget → it cannot join any
+		// batch: [u1,u2] batch, u3 solo, [u4,u5] batch — no starvation corner.
+		const monsterBranch = [
+			...unitBranch(2),
+			rawMessage("u3", `turn u3 says: ${"y".repeat(10_000)}`),
+			toolResultMessage("t3", "result 3"),
+			...unitEntries(4),
+			...unitEntries(5),
+		];
+		const env = makeEnv({ branch: monsterBranch, dispatchBatchTokens: 300, fireInitialEvent: false });
+		env.event();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(3);
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u1");
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u2");
+		expect(batchChunkTextsOf(0).join("\n")).not.toContain("turn u3");
+		// The monster runs alone through the ordinary single-unit framing.
+		expect(stdinOf(1)).toContain("Below is one chunk of a past conversation");
+		expect(chunkTextOf(1)).toContain("turn u3");
+		expect(chunkTextOf(1)).not.toContain("turn u1");
+		expect(batchChunkTextsOf(2).join("\n")).toContain("turn u4");
+		expect(batchChunkTextsOf(2).join("\n")).toContain("turn u5");
+		// In-flight registration covers every dispatched unit id.
+		expect(new Set([...env.runtime.observersInFlight.values()].flatMap((r) => r.unitIds))).toEqual(
+			new Set(["t1", "t2", "t3", "t4", "t5"]),
+		);
+	});
+
+	it("a gap unit splits the contiguity: units on both sides land in different runs", async () => {
+		// unit 2 is observed → a gap between 1 and 3: neither can batch across it.
+		const branch = unitBranch(3, { observed: [2] });
+		const env = makeEnv({ branch, fireInitialEvent: false });
+		env.event();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		expect(chunkTextOf(0)).toContain("turn u1");
+		expect(chunkTextOf(0)).not.toContain("turn u3");
+		expect(chunkTextOf(1)).toContain("turn u3");
+		expect(chunkTextOf(1)).not.toContain("turn u1");
+	});
+
+	it("a same-event-recorded verbatim unit splits the contiguity (verbatim recorded BEFORE the grouping walk)", async () => {
+		// u2 is tiny (< 130 tok) and settles in the same event: pass 1 records it verbatim,
+		// then the walk sees it observed → u1 and u3 dispatch as separate solo runs.
+		const branch = [...unitEntries(1), rawMessage("u2", "tiny"), toolResultMessage("t2", "ok"), ...unitEntries(3)];
+		const env = makeEnv({ branch, fireInitialEvent: false });
+		env.event();
+
+		// Verbatim recorded with no spawn for it.
+		const verbatim = env.appended.filter((a) => a.customType === "om.observations.recorded");
+		expect(verbatim).toHaveLength(1);
+		expect((verbatim[0].data as { coversUpToId: string }).coversUpToId).toBe("t2");
+		// No batch across the verbatim gap.
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		expect(chunkTextOf(0)).toContain("turn u1");
+		expect(chunkTextOf(0)).not.toContain("turn u3");
+		expect(chunkTextOf(1)).toContain("turn u3");
+		expect(chunkTextOf(1)).not.toContain("turn u1");
+	});
+});
+
+describe("batch tier homogeneity (task 59dcd1f8 AC 5)", () => {
+	it("a mixed pending set forms one run per tier — a primary batch and a fallback run, never one mixed batch", async () => {
+		// u1 fresh (primary), u2 with primary exhausted (fallback tier), u3 fresh (primary).
+		const branch = unitBranch(3, {
+			pendings: { 2: { outcome: "failed", primaryAttempts: 2, fallbackAttempts: 0 } },
+		});
+		const env = makeEnv({ branch, model: { provider: "sess", id: "sess-model" }, fireInitialEvent: false });
+		env.event();
+
+		// Three tier-homogeneous runs of one: [u1 primary], [u2 fallback], [u3 primary].
+		expect(spawnWorker).toHaveBeenCalledTimes(3);
+		const models = vi
+			.mocked(buildWorkerArgv)
+			.mock.calls.map((call) => (call[0] as { model: { provider: string; id: string; thinking?: string } }).model);
+		expect(models[0]).toEqual({ provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "low" });
+		expect(models[1]).toEqual({ provider: "sess", id: "sess-model" });
+		expect(models[2]).toEqual({ provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "low" });
+		expect(chunkTextOf(0)).toContain("turn u1");
+		expect(chunkTextOf(0)).not.toContain("turn u2");
+		expect(chunkTextOf(1)).toContain("turn u2");
+		expect(chunkTextOf(1)).not.toContain("turn u3");
+		expect(chunkTextOf(2)).toContain("turn u3");
+		expect(chunkTextOf(2)).not.toContain("turn u1");
+	});
+
+	it("fallback units batch TOGETHER on the session model (one run, whole-list lockstep)", async () => {
+		const branch = unitBranch(2, {
+			pendings: {
+				1: { outcome: "failed", primaryAttempts: 2, fallbackAttempts: 0 },
+				2: { outcome: "failed", primaryAttempts: 2, fallbackAttempts: 0 },
+			},
+		});
+		const env = makeEnv({ branch, model: { provider: "sess", id: "sess-model" }, fireInitialEvent: false });
+		env.event();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		const argv = vi.mocked(buildWorkerArgv).mock.calls[0][0] as { model: { provider: string; id: string } };
+		expect(argv.model).toEqual({ provider: "sess", id: "sess-model" });
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u1");
+		expect(batchChunkTextsOf(0).join("\n")).toContain("turn u2");
+		expect([...env.runtime.observersInFlight.values()][0].unitIds).toEqual(["t1", "t2"]);
+		expect([...env.runtime.observersInFlight.values()][0].tier).toBe("fallback");
+	});
+
+	it("a fallback batch with NO session model waits for the next boundary — no spawn, no markers, nothing consumed", async () => {
+		const branch = unitBranch(2, {
+			pendings: {
+				1: { outcome: "failed", primaryAttempts: 2, fallbackAttempts: 0 },
+				2: { outcome: "failed", primaryAttempts: 2, fallbackAttempts: 0 },
+			},
+		});
+		const env = makeEnv({ branch, fireInitialEvent: false });
+		env.event();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(0);
+		expect(env.appended).toHaveLength(0);
+		expect(env.runtime.observersInFlight.size).toBe(0);
+	});
+
+	it("a model-less fallback unit splits a primary batch (conservative contiguity)", async () => {
+		// u2 is fallback-tier with no session model (skipped today); u1/u3 are fresh primary.
+		const branch = unitBranch(3, {
+			pendings: { 2: { outcome: "failed", primaryAttempts: 2, fallbackAttempts: 0 } },
+		});
+		const env = makeEnv({ branch, fireInitialEvent: false });
+		env.event();
+
+		// u2 waits (nothing consumed); u1 and u3 are separate solo runs across the gap.
+		expect(spawnWorker).toHaveBeenCalledTimes(2);
+		expect(chunkTextOf(0)).toContain("turn u1");
+		expect(chunkTextOf(1)).toContain("turn u3");
+		expect(env.appended).toHaveLength(0);
+	});
+});
+
+describe("batch live-safety (task 59dcd1f8 AC 12)", () => {
+	it("budget 1 vs 1,000,000: identical unit chains and selection — only grouping shifts", async () => {
+		const dispatchWith = async (
+			budget: number,
+		): Promise<{ turns: string[]; recordedEnds: string[]; pendings: Array<Record<string, unknown>> }> => {
+			vi.clearAllMocks();
+			vi.mocked(readWorkerCost).mockReturnValue(undefined);
+			// EVERY run observes (one observation each), so the marker shape under both budgets
+			// is comparable: recorded markers per unit, no attempt slots consumed.
+			vi.mocked(readObserverResult).mockReturnValue({ observations: [observation("2026-05-02T10:05:00")] });
+			const branch = unitBranch(5, { observed: [1, 2] });
+			const env = makeEnv({ branch, dispatchBatchTokens: budget, fireInitialEvent: false });
+			env.event();
+			await env.settle();
+			const turns = vi
+				.mocked(spawnWorker)
+				.mock.calls.map((_call, i) => batchChunkTextsOf(i).join("\n").match(/turn u\d+/g) ?? [])
+				.flat();
+			const recordedEnds = env.appended
+				.filter((a) => a.customType === "om.observations.recorded")
+				.map((r) => (r.data as { coversUpToId: string }).coversUpToId);
+			const pendings = env.appended
+				.filter((a) => a.customType === "om.observations.pending")
+				.map((p) => p.data as Record<string, unknown>);
+			return { turns, recordedEnds, pendings };
+		};
+
+		const tiny = await dispatchWith(1);
+		const huge = await dispatchWith(1_000_000);
+		// The same three units dispatch under both budgets — the unit chain is untouched.
+		expect([...tiny.turns].sort()).toEqual(["turn u3", "turn u4", "turn u5"]);
+		expect([...huge.turns].sort()).toEqual([...tiny.turns].sort());
+		// Markers are per-unit under both: the whole-list batch commit lands the same three
+		// recorded markers (and the same attempt accounting shape) as three solo runs.
+		expect(huge.recordedEnds).toEqual(tiny.recordedEnds);
+		expect(huge.pendings).toEqual(tiny.pendings);
 	});
 });

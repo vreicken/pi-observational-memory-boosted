@@ -616,6 +616,58 @@ describe("registerStatusCommand — engagement floor display", () => {
 		const report = notifications[0].message;
 		expect(report).toContain("next observer: unit-based dispatch — 1 dispatchable unit pending (fires at the next settled turn)");
 	});
+
+	it("reports in-flight batch composition: unit range per batch, runs still counted individually (task 59dcd1f8 AC 13)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		registerStatusCommand(pi, runtime);
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000)),
+			toolResultMessage("t1", "ok"),
+			rawMessage("u2", "x".repeat(40000)),
+			toolResultMessage("t2", "ok"),
+			rawMessage("u3", "x".repeat(40000)),
+			toolResultMessage("t3", "ok"),
+		];
+		// One in-flight BATCH run over units 1–3 (two more single-unit runs would each carry
+		// one unitId and render no composition line).
+		runtime.observersInFlight.set("obs-1", {
+			controller: new AbortController(),
+			unitIds: ["t1", "t2", "t3"],
+			tier: "primary",
+		});
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		// The in-flight count still counts RUNS, and the composition line names the unit range.
+		expect(report).toContain("observers in flight: 1 / 4");
+		expect(report).toContain("batch in flight: units 0-2 as one batch");
+	});
+
+	it("falls back to the most recent batch's composition when nothing batched is in flight", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.lastObserverBatch = "units 0-2 as one batch";
+		registerStatusCommand(pi, runtime);
+		const branch: TestEntry[] = [rawMessage("u1", "x".repeat(40000)), toolResultMessage("t1", "ok")];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		expect(notifications[0].message).toContain("last batch: units 0-2 as one batch");
+	});
 });
 
 // ── registerReconnectProvidersCommand ────────────────────────────────────────────────────

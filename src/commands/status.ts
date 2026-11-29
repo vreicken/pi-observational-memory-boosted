@@ -84,9 +84,33 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			const flags = scanUnitFlags(branch, inFlightUnitIdsOf(runtime.observersInFlight.values()));
 			const dispatchable = flags.filter((flag) => !flag.observed && !flag.inFlight && flag.unit.settled && flag.tier !== "terminal").length;
 
+			// Batch composition (task 59dcd1f8, AC 13): unit range per in-flight batch, e.g.
+			// "units 3-7 as one batch". The in-flight count below still counts RUNS; these lines
+			// name which units each multi-unit run covers (unit indices from the partition).
+			const unitIndexByEndId = new Map(scanUnitFlags(branch).map((flag) => [flag.unit.endId, flag.unit.index] as const));
+			const batchLines: string[] = [];
+			for (const run of runtime.observersInFlight.values()) {
+				if (run.unitIds.length <= 1) continue;
+				const indexes = run.unitIds
+					.map((id) => unitIndexByEndId.get(id))
+					.filter((index): index is number => index !== undefined)
+					.sort((a, b) => a - b);
+				if (indexes.length === 0) continue;
+				batchLines.push(
+					indexes.length === 1
+						? `  batch in flight: unit ${indexes[0]}`
+						: `  batch in flight: units ${indexes[0]}-${indexes[indexes.length - 1]} as one batch`,
+				);
+			}
+			// The most recent multi-unit run's composition (nothing batched in flight right now).
+			if (batchLines.length === 0 && runtime.lastObserverBatch) {
+				batchLines.push(`  last batch: ${runtime.lastObserverBatch}`);
+			}
+
 			const lines = [
 				`om status`,
 				`  observers in flight: ${runtime.observersInFlight.size} / ${runtime.config.observerConcurrency}`,
+				...batchLines,
 				`  active observations: ${folded.activeObservations.length}`,
 				`  next observer: ${disengaged
 					? `clock disengaged — engages at ${observeFloor.toLocaleString()} tok (${(observeFloor - rawTotal).toLocaleString()} to go)`
