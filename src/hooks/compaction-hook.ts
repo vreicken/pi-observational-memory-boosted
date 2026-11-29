@@ -139,7 +139,7 @@ export function canSkipObserverWait(
 	snappedFirstKeptId: string,
 	snappedTail: number | undefined,
 	tailTokens: number,
-	observersInFlight: Iterable<{ unitId: string }>,
+	observersInFlight: Iterable<{ unitIds: readonly string[] }>,
 ): boolean {
 	// Condition 1: snap is only stable under skipped observers when its tail is already <= target.
 	if (snappedTail === undefined || snappedTail > tailTokens) return false;
@@ -148,10 +148,14 @@ export function canSkipObserverWait(
 	const cutoffIndex = indexes.get(snappedFirstKeptId);
 	if (cutoffIndex === undefined) return false; // can't reason about the boundary → wait
 
-	// Condition 2: every in-flight observer must cover a unit that ends at-or-after the cutoff.
-	for (const { unitId } of observersInFlight) {
-		const idx = indexes.get(unitId);
-		if (idx === undefined || idx < cutoffIndex) return false;
+	// Condition 2: every unit covered by an in-flight run must end at-or-after the cutoff. A
+	// dispatch batch (task 59dcd1f8) lists ALL its contained unit ids, so an in-flight batch
+	// blocks the wait unless every one of its units lies at-or-past the cutoff.
+	for (const { unitIds } of observersInFlight) {
+		for (const unitId of unitIds) {
+			const idx = indexes.get(unitId);
+			if (idx === undefined || idx < cutoffIndex) return false;
+		}
 	}
 	return true;
 }

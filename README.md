@@ -129,6 +129,8 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "poolTargetTokens": 10000,           // buffer drains back toward this after consolidation
     "consolidateAtPoolTokens": 20000,    // pool size that triggers a consolidation (200% of target)
     "compactAtContextTokens": 100000,    // tune per model
+    "dispatchBatchTokens": 5000,         // dispatch-batch budget absolute; effective batch budget = min(this, dispatchBatchPercent% × window)
+    "dispatchBatchPercent": 5,           // dispatch-batch budget also as a % OF THE MODEL WINDOW (sizes one batch's serialized payload)
     "tailTokens": 20000,                 // verbatim tail absolute; effective tail = min(this, tailPercent% × window, compact limit)
     "tailPercent": 10,                   // verbatim tail also as a % OF THE MODEL WINDOW (10 keeps today's 20k tail at the 200k reference window)
     "imminenceMarginPercent": 10,        // eviction imminence margin cap as a % OF THE MODEL WINDOW (margin = min(branch-measured reserve, this% × window))

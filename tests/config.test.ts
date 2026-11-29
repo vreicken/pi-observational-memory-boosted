@@ -273,12 +273,15 @@ describe("resolveLimits — the min() resolution chain", () => {
 			compactLimit: 150_000,
 			observeFloor: 68_000,
 			tail: 20_000,
+			batchBudget: 5_000,
 		});
-		// 128k window: percents win → 96k compact / 38.4k floor; tail min(20k, 12.8k, 96k) = 12.8k.
+		// 128k window: percents win → 96k compact / 38.4k floor; tail min(20k, 12.8k, 96k) = 12.8k;
+		// batch budget min(5k, 5% × 128k = 6.4k) = 5k (the absolute binds).
 		expect(resolveLimits(config, { contextWindow: 128_000 })).toEqual({
 			compactLimit: 96_000,
 			observeFloor: 38_400,
 			tail: 12_800,
+			batchBudget: 5_000,
 		});
 	});
 
@@ -331,17 +334,68 @@ describe("resolveLimits — the min() resolution chain", () => {
 		).toBe(10);
 	});
 
+	describe("batchBudget — the fourth member (task 59dcd1f8)", () => {
+		it("defaults 5000 tokens / 5 percent", () => {
+			expect(DEFAULTS.dispatchBatchTokens).toBe(5_000);
+			expect(DEFAULTS.dispatchBatchPercent).toBe(5);
+			const config = loadConfig(cwd);
+			expect(config.dispatchBatchTokens).toBe(5_000);
+			expect(config.dispatchBatchPercent).toBe(5);
+		});
+
+		it("resolves min(dispatchBatchTokens, dispatchBatchPercent/100 × window)", () => {
+			// 1M window: the absolute binds (5k < 50k).
+			expect(resolveLimits(DEFAULTS, { contextWindow: 1_000_000 }).batchBudget).toBe(5_000);
+			// 128k window: still the absolute (5k < 6.4k).
+			expect(resolveLimits(DEFAULTS, { contextWindow: 128_000 }).batchBudget).toBe(5_000);
+			// 8k window: the percent binds — 5% × 8k = 400.
+			expect(resolveLimits(DEFAULTS, { contextWindow: 8_000 }).batchBudget).toBe(400);
+		});
+
+		it("takes NO compactLimit clamp — an oversized batch dial is accepted (payload-size dial, not a context limit)", () => {
+			// dispatchBatchTokens 10k / 100% of an 8k window → 8k, ABOVE the 6k compact limit;
+			// no clamp, no ordering invariant (AC 3).
+			const limits = resolveLimits(
+				{ ...DEFAULTS, dispatchBatchTokens: 10_000, dispatchBatchPercent: 100 },
+				{ contextWindow: 8_000 },
+			);
+			expect(limits.batchBudget).toBe(8_000);
+			expect(limits.batchBudget).toBeGreaterThan(limits.compactLimit);
+		});
+
+		it("dispatchBatchTokens joins the positive-integer number keys", () => {
+			writeSettings({ dispatchBatchTokens: 8_000 });
+			expect(loadConfig(cwd).dispatchBatchTokens).toBe(8_000);
+			// Junk falls back to the default, never to 0 or a negative.
+			for (const junk of [0, -5, 1.5, "8k", null]) {
+				writeSettings({ dispatchBatchTokens: junk as never });
+				expect(loadConfig(cwd).dispatchBatchTokens).toBe(5_000);
+			}
+		});
+
+		it("dispatchBatchPercent validates like the other percent dials (0 < percent ≤ 100)", () => {
+			writeSettings({ dispatchBatchPercent: 37.5, tailPercent: 6.25 });
+			expect(loadConfig(cwd).dispatchBatchPercent).toBe(37.5);
+			writeSettings({ dispatchBatchPercent: 100 });
+			expect(loadConfig(cwd).dispatchBatchPercent).toBe(100);
+			for (const junk of [0, -10, 101, Number.POSITIVE_INFINITY, "5", null]) {
+				writeSettings({ dispatchBatchPercent: junk as never });
+				expect(loadConfig(cwd).dispatchBatchPercent).toBe(DEFAULTS.dispatchBatchPercent);
+			}
+		});
+	});
+
 	it("observeFromTokens: 0 still disables the floor (min(0, …) = 0 → ungated clock)", () => {
 		expect(resolveLimits({ ...config, observeFromTokens: 0 }, { contextWindow: 128_000 }).observeFloor).toBe(0);
 	});
 
 	it("falls back to the configured absolutes when the model or its window is unknown (no clamp)", () => {
-		expect(resolveLimits(config, undefined)).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
-		expect(resolveLimits(config, {})).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
+		expect(resolveLimits(config, undefined)).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000, batchBudget: 5_000 });
+		expect(resolveLimits(config, {})).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000, batchBudget: 5_000 });
 		// Virtual-model safety: a degenerate window (0 / negative / NaN) must not clamp the dials.
-		expect(resolveLimits(config, { contextWindow: 0 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
-		expect(resolveLimits(config, { contextWindow: -5 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
-		expect(resolveLimits(config, { contextWindow: Number.NaN })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000 });
+		expect(resolveLimits(config, { contextWindow: 0 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000, batchBudget: 5_000 });
+		expect(resolveLimits(config, { contextWindow: -5 })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000, batchBudget: 5_000 });
+		expect(resolveLimits(config, { contextWindow: Number.NaN })).toEqual({ compactLimit: 150_000, observeFloor: 68_000, tail: 20_000, batchBudget: 5_000 });
 	});
 
 	it("re-resolves against the CURRENT model (stateless — a mid-session model change is respected)", () => {

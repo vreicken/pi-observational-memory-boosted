@@ -66,6 +66,23 @@ export interface Config {
 	 */
 	tailPercent: number;
 	/**
+	 * Batch-dispatch budget, absolute side of the batch budget's min() chain — see
+	 * `dispatchBatchPercent`. A dispatch batch (task 59dcd1f8: one observer run over several
+	 * contiguous canonical units) accumulates units oldest-first until the batch's serialized
+	 * payload estimate crosses this budget. Sizing is on the SERIALIZED payload estimate
+	 * (estimateStringTokens = chars/4), never on raw unitTokens.
+	 */
+	dispatchBatchTokens: number;
+	/**
+	 * Batch-dispatch budget percent OF THE CURRENT SESSION MODEL'S context window (independent
+	 * dial, 0–100 metric). The effective batch budget is
+	 * min(dispatchBatchTokens, this% × window) — the same survival-from-8k-locals-to-1M-frontier
+	 * rationale as every other percent dial. It is a PAYLOAD-SIZE dial, not a context limit:
+	 * unlike the tail it takes NO compactLimit clamp, and no ordering invariant vs the other
+	 * limits is required. Unknown window → the absolute `dispatchBatchTokens` alone.
+	 */
+	dispatchBatchPercent: number;
+	/**
 	 * Compaction-imminence margin percent OF THE CURRENT SESSION MODEL'S context window
 	 * (independent dial). The effective margin is min(scanReserve, this% × window), where
 	 * scanReserve is the branch-measured reservation: raw tokens from the oldest blocking
@@ -137,6 +154,8 @@ export const DEFAULTS: Config = {
 	compactAtContextTokens: 150_000,
 	compactWindowPercent: 75,
 	engageObserverPercent: 30,
+	dispatchBatchTokens: 5_000,
+	dispatchBatchPercent: 5,
 	tailTokens: 20_000,
 	tailPercent: 10,
 	imminenceMarginPercent: 10,
@@ -218,6 +237,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 		"poolTargetTokens",
 		"consolidateAtPoolTokens",
 		"compactAtContextTokens",
+		"dispatchBatchTokens",
 		"tailTokens",
 		"journeyTargetTokens",
 		"observerConcurrency",
@@ -236,6 +256,8 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	if (compactWindowPercent !== undefined) normalized.compactWindowPercent = compactWindowPercent;
 	const engageObserverPercent = percentOrUndefined(value.engageObserverPercent);
 	if (engageObserverPercent !== undefined) normalized.engageObserverPercent = engageObserverPercent;
+	const dispatchBatchPercent = percentOrUndefined(value.dispatchBatchPercent);
+	if (dispatchBatchPercent !== undefined) normalized.dispatchBatchPercent = dispatchBatchPercent;
 	const tailPercent = percentOrUndefined(value.tailPercent);
 	if (tailPercent !== undefined) normalized.tailPercent = tailPercent;
 	const imminenceMarginPercent = percentOrUndefined(value.imminenceMarginPercent);
@@ -357,6 +379,12 @@ export type ResolvedLimits = {
 	observeFloor: number;
 	/** The effective verbatim-tail target for the CURRENT session model. */
 	tail: number;
+	/**
+	 * The effective batch-dispatch budget for the CURRENT session model (task 59dcd1f8):
+	 * min(dispatchBatchTokens, dispatchBatchPercent/100 × window). A payload-SIZE dial, not a
+	 * context limit — NO compactLimit clamp, no ordering invariant vs the other members.
+	 */
+	batchBudget: number;
 };
 
 /**
@@ -370,6 +398,9 @@ export type ResolvedLimits = {
  *                        compactLimit )   ← clamp, ONLY because the dials are independent
  *   tail         = min( tailTokens,             tailPercent/100 × window,
  *                        compactLimit )   ← clamp, same independent-dials cost
+ *   batchBudget  = min( dispatchBatchTokens,   dispatchBatchPercent/100 × window )
+ *                        — NO clamp: a payload-SIZE dial (task 59dcd1f8), not a context
+ *                        limit; no ordering invariant vs the other members is required.
  *
  * The clamps are the honest cost of independence: a user CAN set engage% ≥ compact% (floor
  * silently clamps to the compact limit) or tail% ≥ compact% with tailTokens ≥ compactLimit
@@ -385,11 +416,17 @@ export type ResolvedLimits = {
  * documented at the `tailPercent` dial too). (compactLimit ≤ compactWindowPercent/100 ×
  * window ≤ window always holds; every percent is validated in (0, 100].)
  *
+ * The batch budget joins as the FOURTH member (task 59dcd1f8): it sizes one dispatch batch's
+ * serialized payload, so it is NOT a context limit — no compactLimit clamp (unlike the tail)
+ * and no ordering invariant vs the other limits; an inverted batch dial is the user's own
+ * geometry, same accepted shape as the tail's equality case.
+ *
  * Pure and stateless: evaluated against the CURRENT session model at each use site (a few float
  * ops on paths that already run ledger folds), so a mid-session model change is reflected at
  * the next boundary for free — no `model_select` subscription needed. Unknown model/window →
- * the configured absolutes only (tail falls back to `tailTokens`; no clamp in that case;
- * ordering then relies on user config, same as today).
+ * the configured absolutes only (tail falls back to `tailTokens`; batchBudget falls back to
+ * `dispatchBatchTokens` alone; no clamp in that case; ordering then relies on user config,
+ * same as today).
  */
 export function resolveLimits(config: Config, sessionModel?: { contextWindow?: number } | undefined): ResolvedLimits {
 	const window = sessionModel?.contextWindow;
@@ -398,6 +435,7 @@ export function resolveLimits(config: Config, sessionModel?: { contextWindow?: n
 			compactLimit: config.compactAtContextTokens,
 			observeFloor: config.observeFromTokens,
 			tail: config.tailTokens,
+			batchBudget: config.dispatchBatchTokens,
 		};
 	}
 	const compactLimit = Math.min(config.compactAtContextTokens, (config.compactWindowPercent / 100) * window);
@@ -407,5 +445,6 @@ export function resolveLimits(config: Config, sessionModel?: { contextWindow?: n
 		compactLimit,
 	);
 	const tail = Math.min(config.tailTokens, (config.tailPercent / 100) * window, compactLimit);
-	return { compactLimit, observeFloor, tail };
+	const batchBudget = Math.min(config.dispatchBatchTokens, (config.dispatchBatchPercent / 100) * window);
+	return { compactLimit, observeFloor, tail, batchBudget };
 }

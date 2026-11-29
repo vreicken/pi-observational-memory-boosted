@@ -222,11 +222,18 @@ export function scanUnitFlags(branch: Entry[], inFlightUnitIds?: ReadonlySet<str
 	});
 }
 
-/** Ids of the units currently being observed in-flight (the scan's overlay input). */
+/**
+ * Ids of the units currently being observed in-flight (the scan's overlay input). One in-flight
+ * run may cover SEVERAL units (a dispatch batch, task 59dcd1f8): every run's `unitIds` list is
+ * flattened, so the overlay covers the batch's whole unit range and the compaction cut scan
+ * never cuts into a batch that is still working.
+ */
 export function inFlightUnitIdsOf(
-	observersInFlight: Iterable<{ unitId: string }>,
+	observersInFlight: Iterable<{ unitIds: readonly string[] }>,
 ): Set<string> {
 	const ids = new Set<string>();
-	for (const { unitId } of observersInFlight) ids.add(unitId);
+	for (const { unitIds } of observersInFlight) {
+		for (const unitId of unitIds) ids.add(unitId);
+	}
 	return ids;
 }

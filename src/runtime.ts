@@ -1,5 +1,6 @@
 import { type Config, DEFAULTS, loadConfig, resolveLimits, sessionContextWindow, type WindowSource } from "./config.js";
 import {
+	inFlightUnitIdsOf,
 	poolTokens,
 	promotableObservations,
 	rawTokensAfterIndex,
@@ -39,15 +40,15 @@ export class Runtime {
 	memoryRoot = "";
 
 	/**
-	 * In-flight observer subprocesses, keyed by runId. `unitId` is the observer unit's CANONICAL
-	 * end-entry id (the unit's coversUpToId): it lets compaction decide whether the observer can
-	 * affect the rendered block (an observer whose unit lands entirely in the verbatim tail is
-	 * excluded from the projection regardless, so compaction need not wait for it), feeds the
-	 * flag scan's in-flight overlay, and carries the tier seen at spawn.
+	 * In-flight observer subprocesses, keyed by runId. `unitIds` lists EVERY canonical unit the
+	 * run covers, by CANONICAL end-entry id (the units' coversUpToIds) — a single-unit run lists
+	 * one id, a dispatch batch (task 59dcd1f8) lists all its contained units so the compaction
+	 * cut scan, the flag overlay and the R5 wait treat the in-flight run as covering its whole
+	 * unit range. The tier seen at spawn rides along.
 	 */
 	readonly observersInFlight = new Map<
 		string,
-		{ controller: AbortController; unitId: string; tier?: "primary" | "fallback" }
+		{ controller: AbortController; unitIds: string[]; tier?: "primary" | "fallback" }
 	>();
 
 	/** In-flight observer async tasks, so compaction can wait for settled memory state (design R5). */
@@ -67,7 +68,7 @@ export class Runtime {
 	 * state to keep in sync.
 	 */
 	inFlightObserverUnitIds(): Set<string> {
-		return new Set([...this.observersInFlight.values()].map((observer) => observer.unitId));
+		return inFlightUnitIdsOf(this.observersInFlight.values());
 	}
 
 	/**
@@ -94,6 +95,13 @@ export class Runtime {
 
 	/** Last worker error message, surfaced by /om:status. */
 	lastWorkerError: string | undefined;
+
+	/**
+	 * Composition of the most recent multi-unit observer run ("units 3-7 as one batch"),
+	 * surfaced by /om:status (task 59dcd1f8 AC 13). Ephemeral in-process state, like the
+	 * in-flight map: gone on resume, where the composition re-derives on the next dispatch.
+	 */
+	lastObserverBatch: string | undefined;
 
 	/**
 	 * The MASTER session's cwd (ctx.cwd), captured together with the config load in

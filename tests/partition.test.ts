@@ -222,15 +222,15 @@ describe("scanUnitFlags — the fold (AC 2)", () => {
 			toolResultMessage("t1", "out"),
 			observationsPendingEntry("p1", { coversUpToId: "t1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
 		];
-		const inFlight = inFlightUnitIdsOf([{ unitId: "t1" }]);
+		const inFlight = inFlightUnitIdsOf([{ unitIds: ["t1"] }]);
 		const flags = scanUnitFlags(branch, inFlight);
 		expect(flags[0].inFlight).toBe(true);
 		expect(flags[0].blocking).toBe(true); // in-flight exhausted unit still blocks the cut
 	});
 
-	it("in-flight overlay fed from observersInFlight-shaped values keyed on unitId", () => {
+	it("in-flight overlay fed from observersInFlight-shaped values keyed on unitIds lists", () => {
 		expect(inFlightUnitIdsOf([])).toEqual(new Set());
-		expect(inFlightUnitIdsOf([{ unitId: "t1" }, { unitId: "t2" }])).toEqual(new Set(["t1", "t2"]));
+		expect(inFlightUnitIdsOf([{ unitIds: ["t1"] }, { unitIds: ["t2"] }])).toEqual(new Set(["t1", "t2"]));
 	});
 });
 
