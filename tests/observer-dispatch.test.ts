@@ -24,6 +24,7 @@ vi.mock("../src/spawn/runs.js", () => ({
 import { spawnWorker, buildWorkerArgv } from "../src/spawn/launch.js";
 import { readObserverResult, readWorkerCost } from "../src/spawn/runs.js";
 import { dispatchObserver, evaluateObserverTriggers } from "../src/hooks/observer-trigger.js";
+import { foldLedger } from "../src/ledger/index.js";
 import { Runtime } from "../src/runtime.js";
 import type { TestEntry } from "./fixtures/session.js";
 import {
@@ -152,7 +153,13 @@ function makeEnv(opts: {
 	const ctx = {
 		hasUI: true,
 		ui: { notify: () => {} },
-		sessionManager: { getBranch: () => branch, getEntries: () => [] },
+		// getBranch() must hand back a FRESH array, as the real SessionManager does: it walks
+		// the entry tree and builds a new path array per call, and appendEntry() only links a
+		// new entry as the leaf. Aliasing this array to the harness's mutable `branch` made
+		// entries appended DURING an event (the verbatim tier's recorded marker) visible to a
+		// scan that had already captured its snapshot, which production never does — that hid
+		// the two-pass verbatim/batch contiguity defect these tests now catch.
+		sessionManager: { getBranch: () => [...branch], getEntries: () => [] },
 		getContextUsage: () => undefined,
 		model: opts.model,
 		thinkingLevel: opts.thinkingLevel,
@@ -538,6 +545,33 @@ describe("tiny-unit verbatim tier (AC 5 / AC 9(g)) — deterministic, no observe
 		expect(records).toHaveLength(1);
 		const data = records[0].data as { observations: Array<{ content: string }> };
 		expect(data.observations.map((o) => o.content)).toEqual(["User message: hi"]);
+	});
+
+	it("two tiny units recorded in the SAME event get distinct observation ids and both survive the fold", async () => {
+		// Both records are made inside ONE boundary event, so the disambiguator set has to be
+		// re-read between them. Resolving both against one pre-pass ledger snapshot gives them the
+		// same minute-stamped id, and the fold's first-valid-record-wins silently DROPS the second
+		// observation — its unit still counts as observed, so the content is lost with no marker
+		// anywhere to say so.
+		const env = makeEnv({
+			branch: [
+				rawMessage("u1", "tiny one"),
+				toolResultMessage("t1", "ok"),
+				rawMessage("u2", "tiny two"),
+				toolResultMessage("t2", "ok"),
+			],
+		});
+		await env.settle();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(0);
+		const records = recorded(env);
+		expect(records).toHaveLength(2);
+		const ids = records.map(
+			(record) => (record.data as { observations: Array<{ timestamp: string }> }).observations[0].timestamp,
+		);
+		expect(new Set(ids).size).toBe(2);
+		const pooled = foldLedger(env.branch as never).activeObservations.map((observation) => observation.content);
+		expect(pooled).toEqual(["User message: tiny one | ok", "User message: tiny two | ok"]);
 	});
 
 	it("a recorded verbatim unit is observed — a later boundary event neither re-records nor re-dispatches it", async () => {
