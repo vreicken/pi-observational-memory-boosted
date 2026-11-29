@@ -385,23 +385,58 @@ describe("filterEvictableSpans", () => {
 		expect(kept).toEqual([]);
 	});
 
+	// `observedTurn()` carries no `om.observations.recorded` entry, so every span on it is
+	// rejected by the covering-chunk-presence check (step 5b) before the size / cost guards
+	// below are ever reached — which is why the two tests that name those guards used to pass
+	// without exercising them. Appending the record the span actually relies on puts the
+	// named guard back in the path (the trailing, still-unobserved turn stays verbatim, and its
+	// unit starts tipward of the covering boundary, so the blocker-position guard is inert).
+	function coveredObservedTurn(): TestEntry[] {
+		return [
+			...observedTurn(),
+			observationsRecordedEntry("om1", { observations: [observation("2026-05-02T09:00:00")], coversUpToId: "r1" }),
+		];
+	}
+
 	it("rejects an undersized span on the live branch", () => {
-		const branch = observedTurn();
-		const kept = filterEvictableSpans(
+		const branch = coveredObservedTurn();
+		const blockerStartIndex = blockingUnitStartIndex(branch as never);
+		const pending = [span(["u1", "a1", "r1"], branch)];
+		expect(filterEvictableSpans(
 			branch,
-			[span(["u1", "a1", "r1"], branch)],
-			{ ...BASE_INPUTS, minTokens: 1_000_000 }, // far above any real span total
-		);
-		expect(kept).toEqual([]);
+			pending,
+			{ ...BASE_INPUTS, minTokens: 1_000_000, blockerStartIndex }, // far above any real span total
+		)).toEqual([]);
+		// Positive control on the same branch: with the floor lowered the identical span IS kept,
+		// so the size guard — not the covering-chunk check — is what rejects it above.
+		expect(filterEvictableSpans(branch, pending, { ...BASE_INPUTS, blockerStartIndex })).toHaveLength(1);
+	});
+
+	it("rejects a span a compaction already follows (it was folded — omitting it is redundant metadata)", () => {
+		// A compaction landed at the tip after the observer committed: no later source entry
+		// exists, so `spanTerminates` meets the compaction entry first and drops the span.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "prompt one"),
+			toolResultMessage("r1", GIANT),
+			observationsRecordedEntry("om1", { observations: [observation("2026-05-02T09:00:00")], coversUpToId: "r1" }),
+			compactionEntry("c1", { firstKeptEntryId: "u1" }),
+		];
+		expect(filterEvictableSpans(
+			branch,
+			[span(["u1", "r1"], branch, "r1")],
+			{ ...BASE_INPUTS, blockerStartIndex: blockingUnitStartIndex(branch as never) },
+		)).toEqual([]);
 	});
 
 	it("rejects a stale span whose end is out of the shallow window", () => {
-		const branch = observedTurn();
-		const kept = filterEvictableSpans(branch, [span(["u1", "a1", "r1"], branch)], {
-			...BASE_INPUTS,
-			windowTokens: 1,
-		});
-		expect(kept).toEqual([]);
+		const branch = coveredObservedTurn();
+		const blockerStartIndex = blockingUnitStartIndex(branch as never);
+		const pending = [span(["u1", "a1", "r1"], branch)];
+		expect(filterEvictableSpans(branch, pending, { ...BASE_INPUTS, windowTokens: 1, blockerStartIndex })).toEqual([]);
+		// Positive control: one token wider than the suffix behind the span end (u2) and the same
+		// span is kept — the cost guard is the discriminator.
+		const suffix = estimateEntryTokens(branch[3]); // u2
+		expect(filterEvictableSpans(branch, pending, { ...BASE_INPUTS, windowTokens: suffix + 1, blockerStartIndex })).toHaveLength(1);
 	});
 
 	it("rejects an un-terminated span (the turn continues past its last member)", () => {
@@ -740,11 +775,58 @@ describe("filterEvictableSpans", () => {
 		const branch = behindBlockerBranch("z".repeat(84_000)); // ≈21k of filler
 		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, tailTokens: 20_000, windowTokens: 100_000 };
 
+		// Same mechanism at the 20k tail: the snap still cannot cut past turn 2 and folds only
+		// turn 1's observation, so an evicted turn 3 would be in neither representation.
+		expect(snapCutoff(branch, "u5", 20_000).firstKeptId).toBe("u2");
+		expect(buildCompactionProjection(branch, "u2").observations.map((o) => o.content)).toEqual([
+			"Observation 2026-05-02T10:00:00",
+		]);
+
 		expect(blockingUnitStartIndex(branch as never)).toBe(3);
 		expect(filterEvictableSpans(
 			branch,
 			[span(["u3", "r3"], branch, "r3")],
 			{ ...inputs, blockerStartIndex: 3 },
+		)).toEqual([]);
+		// Inertness control (this is the NARROW band): here guard #7's tail proxy passes and the
+		// span is evicted without the blocker position — so the rejection above is the new guard's
+		// doing, not the cost or size checks.
+		expect(filterEvictableSpans(
+			branch,
+			[span(["u3", "r3"], branch, "r3")],
+			{ ...inputs, blockerStartIndex: undefined },
+		)).toHaveLength(1);
+	});
+
+	// Documented conservative over-stand-down (see the guard's own comment): with the oldest unit
+	// blocking at branch HEAD, snapCutoff has no legal candidate and falls back to pi's proposal /
+	// the boundary-tail estimate, which would cut ≈ tailTokens from the tip and fold spans there
+	// safely. The guard deliberately does not model that fallback, so it stands down for EVERY
+	// span. Pinned here so a later "tightening" cannot silently reopen the hole it closes.
+	it("stands down for every span while the oldest unit blocks at branch HEAD (documented over-stand-down)", () => {
+		const branch: TestEntry[] = [
+			rawMessage("u1", "prompt one"), // never observed → the blocker starts at branch index 0
+			toolResultMessage("r1", small),
+			rawMessage("u2", "prompt two"),
+			toolResultMessage("r2", GIANT), // the span to test: observed, tipward of the blocker
+			observationsRecordedEntry("om2", { observations: [observation("2026-05-02T11:00:00")], coversUpToId: "r2" }),
+			rawMessage("u3", GIANT), // terminates turn 2, and clears the resolved 800-token tail
+		];
+		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, tailTokens: 800, windowTokens: 100_000 };
+		const blockerStartIndex = blockingUnitStartIndex(branch as never);
+		expect(blockerStartIndex).toBe(0);
+
+		// Guard #7 alone keeps it (≈10k of conversation after r2 ≥ the 800 target) …
+		expect(filterEvictableSpans(
+			branch,
+			[span(["u2", "r2"], branch, "r2")],
+			{ ...inputs, blockerStartIndex: undefined },
+		)).toHaveLength(1);
+		// … and the blocker-position guard stands it down anyway (the safe direction).
+		expect(filterEvictableSpans(
+			branch,
+			[span(["u2", "r2"], branch, "r2")],
+			{ ...inputs, blockerStartIndex },
 		)).toEqual([]);
 	});
 
