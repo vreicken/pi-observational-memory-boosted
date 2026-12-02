@@ -964,9 +964,9 @@ describe("batch tier homogeneity (task 59dcd1f8 AC 5)", () => {
 		const models = vi
 			.mocked(buildWorkerArgv)
 			.mock.calls.map((call) => (call[0] as { model: { provider: string; id: string; thinking?: string } }).model);
-		expect(models[0]).toEqual({ provider: "command-code", id: "deepseek/deepseek-v4.1-flash", thinking: "low" });
+		expect(models[0]).toEqual({ provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "low" });
 		expect(models[1]).toEqual({ provider: "sess", id: "sess-model" });
-		expect(models[2]).toEqual({ provider: "command-code", id: "deepseek/deepseek-v4.1-flash", thinking: "low" });
+		expect(models[2]).toEqual({ provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "low" });
 		expect(chunkTextOf(0)).toContain("turn u1");
 		expect(chunkTextOf(0)).not.toContain("turn u2");
 		expect(chunkTextOf(1)).toContain("turn u2");

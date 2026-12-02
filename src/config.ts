@@ -163,9 +163,9 @@ export const DEFAULTS: Config = {
 	observerConcurrency: 4,
 	resumeAfterMidRunCompaction: true,
 	models: {
-		observer: { provider: "command-code", id: "deepseek/deepseek-v4.1-flash", thinking: "low" },
-		// v4.1 flash supports off/low/high/max (command-code catalog) — no medium.
-		consolidator: { provider: "command-code", id: "deepseek/deepseek-v4.1-flash", thinking: "high" },
+		observer: { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "low" },
+		// v4.1 flash supports off/low/high/max (community commandcode provider catalog) — no medium.
+		consolidator: { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", thinking: "high" },
 	},
 	enabledByDefault: true,
 	passive: false,
