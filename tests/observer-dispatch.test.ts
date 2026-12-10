@@ -986,27 +986,41 @@ describe("batch live-safety (task 59dcd1f8 AC 12, trigger-at-budget form)", () =
 		// all three (234 → 468 → 702 ≥ 500 closes at the crossing unit).
 		const dispatchWith = async (
 			budget: number,
-		): Promise<{ runs: number; turns: string[]; recordedEnds: string[]; pendings: Array<Record<string, unknown>> }> => {
+		): Promise<{
+			runs: number;
+			turns: string[];
+			recordedEnds: string[];
+			recordedObservations: string[][];
+			pendings: Array<Record<string, unknown>>;
+		}> => {
 			vi.clearAllMocks();
 			vi.mocked(readWorkerCost).mockReturnValue(undefined);
-			// EVERY run observes (one observation each), so the marker shape under both budgets
-			// is comparable: recorded markers per unit, no attempt slots consumed.
-			vi.mocked(readObserverResult).mockReturnValue({ observations: [observation("2026-05-02T10:05:00")] });
 			const branch = unitBranch(5, { observed: [1, 2] });
 			const env = makeEnv({ branch, dispatchBatchTokens: budget, fireInitialEvent: false });
+			// EVERY run observes (one observation each), so the marker shape under both budgets
+			// is comparable: recorded markers per unit, no attempt slots consumed. Seeding the
+			// ENV's result queue is the only way to do that: makeEnv installs its own
+			// readObserverResult implementation, so a mockReturnValue set before it is overridden
+			// and every run would take the zero-observation path instead (which is how this test
+			// once compared two empty recorded-marker lists).
+			env.resultQueue = Array.from({ length: 5 }, (_unused, i) => ({
+				observations: [observation(`2026-05-02T10:0${i + 5}:00`)],
+			}));
 			env.event();
 			await env.settle();
 			const turns = vi
 				.mocked(spawnWorker)
 				.mock.calls.map((_call, i) => batchChunkTextsOf(i).join("\n").match(/turn u\d+/g) ?? [])
 				.flat();
-			const recordedEnds = env.appended
-				.filter((a) => a.customType === "om.observations.recorded")
-				.map((r) => (r.data as { coversUpToId: string }).coversUpToId);
+			const recorded = env.appended.filter((a) => a.customType === "om.observations.recorded");
+			const recordedEnds = recorded.map((r) => (r.data as { coversUpToId: string }).coversUpToId);
+			const recordedObservations = recorded.map((r) =>
+				(r.data as { observations: Array<{ timestamp: string }> }).observations.map((o) => o.timestamp),
+			);
 			const pendings = env.appended
 				.filter((a) => a.customType === "om.observations.pending")
 				.map((p) => p.data as Record<string, unknown>);
-			return { runs: vi.mocked(spawnWorker).mock.calls.length, turns, recordedEnds, pendings };
+			return { runs: vi.mocked(spawnWorker).mock.calls.length, turns, recordedEnds, recordedObservations, pendings };
 		};
 
 		const perUnit = await dispatchWith(200);
@@ -1018,8 +1032,20 @@ describe("batch live-safety (task 59dcd1f8 AC 12, trigger-at-budget form)", () =
 		expect(perUnit.runs).toBe(3);
 		expect(batched.runs).toBe(1);
 		// Markers are per-unit under both: the whole-list batch commit lands the same three
-		// recorded markers (and the same attempt accounting shape) as three solo runs.
+		// recorded markers (and the same attempt accounting shape) as three solo runs. The
+		// marker list is asserted non-empty so the comparison cannot pass on two empty arrays.
+		expect(perUnit.recordedEnds).toEqual(["t3", "t4", "t5"]);
 		expect(batched.recordedEnds).toEqual(perUnit.recordedEnds);
+		expect(perUnit.pendings).toEqual([]);
 		expect(batched.pendings).toEqual(perUnit.pendings);
+		// Whole-list semantics (AC 6) is what makes the two identical at the MARKER level while
+		// the OBSERVATION copies differ: each solo run recorded one observation of its own (three
+		// distinct ids); the ONE batch run's single observation is carried by all three markers.
+		expect(perUnit.recordedObservations).toHaveLength(3);
+		expect(perUnit.recordedObservations.map((ids) => ids[0])).toHaveLength(3);
+		expect(new Set(perUnit.recordedObservations.map((ids) => ids[0])).size).toBe(3);
+		expect(batched.recordedObservations).toHaveLength(3);
+		expect(new Set(batched.recordedObservations.map((ids) => ids.join(","))).size).toBe(1);
+		expect(batched.recordedObservations[0]).toHaveLength(1);
 	});
 });
