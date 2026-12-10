@@ -887,6 +887,33 @@ describe("batch dispatch shapes (task 59dcd1f8, trigger-at-budget owner ruling 2
 		);
 	});
 
+	it("an oversized unit mid-accumulation rides as the run's TAIL — no solo carve-out", async () => {
+		// Owner ruling 2026-12-08 (correction 2): the monster exception is DELETED, so a unit
+		// that pushes the running total past the budget CLOSES the run it is in instead of
+		// being pulled out into its own. Fifteen ~234-token units (≈3.5k) sit under the 5000
+		// budget; the ~2.5k unit after them is what crosses it, so the run closes WITH that
+		// unit inside — one run, the oversized unit last. It is the ruling's own consequence
+		// (no observed unit can be stranded interior to pending mass by a mid-run crossing),
+		// and it is the shape the deleted monster exception used to swallow.
+		const branch = [
+			...unitBranch(15),
+			rawMessage("u-big", `turn u-big says: ${"y".repeat(10_000)}`),
+			toolResultMessage("t-big", "big result"),
+		];
+		const env = makeEnv({ branch, dispatchBatchTokens: 5000, fireInitialEvent: false });
+		env.event();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		const chunks = batchChunkTextsOf(0);
+		expect(chunks).toHaveLength(16);
+		expect(chunks[0]).toContain("turn u1");
+		expect(chunks[15]).toContain("turn u-big");
+		expect(chunks[15]).not.toContain("turn u14");
+		const inFlight = [...env.runtime.observersInFlight.values()][0];
+		expect(inFlight.unitIds).toHaveLength(16);
+		expect(inFlight.unitIds[15]).toBe("t-big");
+	});
+
 	it("a gap unit splits the contiguity: units on both sides land in different runs", async () => {
 		// unit 2 is observed → a gap between 1 and 3: neither can batch across it. Budget 1
 		// fires each side's unit as its own run in the SAME event — no waiting on each other.
