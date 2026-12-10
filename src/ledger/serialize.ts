@@ -17,12 +17,10 @@ function formatTimestamp(v: number | string | undefined): string {
 	return Number.isNaN(d.getTime()) ? "????-??-?? ??:??" : fmtUtc(d);
 }
 
-/** "YYYY-MM-DD HH:MM" in UTC — run headers and the verbatim-tier model stamp. */
+/** "YYYY-MM-DD HH:MM" in UTC — the "Current UTC time:" run headers. */
 export function nowTimestamp(): string {
 	return fmtUtc(new Date());
 }
-
-export const MAX_RECORD_CONTENT_CHARS = 10_000;
 
 // -----------------------------------------------------------------------------
 // Observer-payload tool results: label + outcome ONLY (task e7301ed3, owner decision
@@ -38,13 +36,6 @@ export const MAX_RECORD_CONTENT_CHARS = 10_000;
 // for anything the master did not extract. The durable branch keeps full results — this is
 // a view, and a retry can re-render.
 // -----------------------------------------------------------------------------
-
-export function truncateRecordContent(content: string): string {
-	if (content.length <= MAX_RECORD_CONTENT_CHARS) return content;
-	const head = content.slice(0, MAX_RECORD_CONTENT_CHARS);
-	const dropped = content.length - MAX_RECORD_CONTENT_CHARS;
-	return `${head} … [truncated ${dropped} chars]`;
-}
 
 function textAndPlaceholders(content: unknown, options: { includeThinking?: boolean } = {}): string {
 	if (typeof content === "string") return content;
@@ -66,7 +57,7 @@ function textAndPlaceholders(content: unknown, options: { includeThinking?: bool
 				continue;
 			}
 			// Excluded thinking is private deliberation, not content — skip silently, no
-			// placeholder (sourceEntryPlainText's verbatim-tier path; see task 5e11c803).
+			// placeholder (the privacy guarantee of task 5e11c803).
 			continue;
 		}
 		if (block.type === "toolCall" && typeof block.name === "string") {
@@ -124,43 +115,6 @@ export type RenderableEntry = {
 	summary?: unknown;
 };
 
-/**
- * The plain text of one source entry — the raw content without the timestamp label wrapper
- * (used by the tiny-unit verbatim tier, which renders its own kind label). Mirrors the
- * per-kind rendering of `serializeBranchEntries`, with ONE documented divergence: the
- * verbatim tier renders a tool result's full text (a tiny unit, < 130 tokens, can never
- * hold an oversized result), while the observer payload renders tool results as label +
- * outcome only — owner decision 2026-11-18 (task e7301ed3). Thinking stays excluded and
- * contributes no placeholder (it is private deliberation, not observation content).
- */
-export function sourceEntryPlainText(entry: RenderableEntry): string {
-	if (entry.type === "message" && entry.message) {
-		const msg = entry.message as Message;
-		if (msg.role === "assistant") {
-			return textAndPlaceholders(msg.content)
-				.split("\n")
-				.filter(Boolean)
-				.join(" ");
-		}
-		return textOnly(msg.content);
-	}
-	if (entry.type === "custom_message") return renderCustomMessageText(entry);
-	if (entry.type === "branch_summary" && typeof entry.summary === "string") return entry.summary;
-	return "";
-}
-
-function renderCustomMessageText(entry: RenderableEntry): string {
-	const text =
-		typeof entry.content === "string"
-			? entry.content
-			: Array.isArray(entry.content)
-				? (entry.content as Array<{ type?: string; text?: string }>)
-						.filter((b) => b?.type === "text" && typeof b.text === "string")
-						.map((b) => b.text as string)
-						.join(" ")
-				: "";
-	return text;
-}
 
 function renderCustomMessage(entry: RenderableEntry): string {
 	const time = formatTimestamp(entry.timestamp);

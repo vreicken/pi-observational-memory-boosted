@@ -1,17 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
-	MAX_RECORD_CONTENT_CHARS,
 	nowTimestamp,
 	serializeBranchEntries,
 	serializeSourceAddressedBranchEntries,
-	sourceEntryPlainText,
-	truncateRecordContent,
 } from "../src/ledger/serialize.js";
 import { partitionBranch } from "../src/ledger/partition.js";
 import {
 	branchSummary,
-	compactionEntry,
 	customMessage,
 	rawMessage,
 	textCustomMessage,
@@ -19,83 +15,10 @@ import {
 } from "./fixtures/session.js";
 
 /**
- * The serializers behind the tiny-unit verbatim tier (task 6090069b AC 5): the verbatim
- * observation's content is only as good as `sourceEntryPlainText`'s per-kind rendering, and
- * the observer payload is built by `serializeBranchEntries`. Both were previously exercised
- * only indirectly; the custom_message / branch_summary kinds had no assertions at all.
+ * The observer-payload serializers (task 6090069b AC 11): the payload is built by
+ * `serializeBranchEntries` over per-kind rendering — the custom_message / branch_summary
+ * kinds had no assertions at all before the payload serializer tests.
  */
-
-describe("sourceEntryPlainText — raw text per source kind (no timestamp wrapper, no thinking)", () => {
-	it("renders a user message's text", () => {
-		expect(sourceEntryPlainText(rawMessage("u1", "hello there"))).toBe("hello there");
-	});
-
-	it("renders a tool result's text", () => {
-		expect(sourceEntryPlainText(toolResultMessage("t1", "exit 0"))).toBe("exit 0");
-	});
-
-	it("renders an assistant message with thinking dropped and tool calls as placeholders", () => {
-		const entry = rawMessage("a1", "", {
-			message: {
-				role: "assistant",
-				content: [
-					{ type: "thinking", thinking: "private deliberation" },
-					{ type: "text", text: "reading the file" },
-					{ type: "toolCall", name: "bash", arguments: { cmd: "ls" } },
-				],
-			},
-		});
-		// The privacy guarantee: thinking text never reaches the serialized content; tool calls
-		// are placeholders. The excluded thinking block contributes nothing — no placeholder
-		// either — so the text and tool-call placeholder follow each other directly.
-		const text = sourceEntryPlainText(entry);
-		expect(text).not.toContain("private deliberation");
-		expect(text).toContain("reading the file");
-		expect(text).toContain('[bash({"cmd":"ls"})]');
-		expect(text).toBe('reading the file [bash({"cmd":"ls"})]');
-	});
-
-	it("contributes no placeholder for an assistant entry containing ONLY a thinking block", () => {
-		const entry = rawMessage("a2", "", {
-			message: {
-				role: "assistant",
-				content: [{ type: "thinking", thinking: "private deliberation" }],
-			},
-		});
-		expect(sourceEntryPlainText(entry)).toBe("");
-	});
-
-	it("renders custom_message text from string and block content", () => {
-		expect(sourceEntryPlainText(textCustomMessage("c1", "a side note"))).toBe("a side note");
-		expect(
-			sourceEntryPlainText(
-				customMessage("c2", [
-					{ type: "text", text: "first" },
-					{ type: "text", text: "second" },
-					{ type: "image", data: "…" },
-				]),
-			),
-		).toBe("first second");
-	});
-
-	it("renders a branch summary's summary", () => {
-		expect(sourceEntryPlainText(branchSummary("s1", "the prior branch, summarized"))).toBe("the prior branch, summarized");
-	});
-
-	it("returns an empty string for a non-source entry (defensive fallback)", () => {
-		expect(sourceEntryPlainText(compactionEntry("k1"))).toBe("");
-	});
-
-	it("truncates oversized record content with an explicit dropped-char count (claim honesty)", () => {
-		const short = "x".repeat(MAX_RECORD_CONTENT_CHARS);
-		expect(truncateRecordContent(short)).toBe(short);
-		const long = "x".repeat(MAX_RECORD_CONTENT_CHARS + 25);
-		const truncated = truncateRecordContent(long);
-		expect(truncated.startsWith(short)).toBe(true);
-		expect(truncated).toContain("[truncated 25 chars]");
-	});
-});
-
 describe("serializeBranchEntries — per-kind block rendering", () => {
 	it("renders custom_message and branch_summary blocks with their labels", () => {
 		const text = serializeBranchEntries([
@@ -169,7 +92,7 @@ describe("UTC timestamp rendering — chunk labels and run headers (task 0fcf046
 		expect(text).toContain("[User @ 2026-06-25 14:30]");
 	});
 
-	it("renders nowTimestamp() (the run header / verbatim-tier stamp) in UTC", () => {
+	it("renders nowTimestamp() (the run header) in UTC", () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-06-25T14:30:00Z"));
 		try {
@@ -536,17 +459,7 @@ describe("defensive entry shapes — payload assembly never throws and never emi
 		expect(serializeBranchEntries([noArgs])).toBe("[Assistant @ ????-??-?? ??:??]: [bash({})]");
 	});
 
-	it("the verbatim tier's text extraction survives null, non-array and absent content", () => {
-		const toolResult = (content: unknown) =>
-			rawMessage("t1", "", { message: { role: "toolResult", toolName: "bash", content } as never });
-		expect(sourceEntryPlainText(toolResult(null))).toBe("");
-		expect(sourceEntryPlainText(toolResult(42))).toBe("");
-		expect(sourceEntryPlainText(toolResult("plain text"))).toBe("plain text");
-	});
-
-	it("a custom message's string and unusable content both render without throwing", () => {
-		expect(sourceEntryPlainText({ type: "custom_message", content: "custom text" })).toBe("custom text");
-		expect(sourceEntryPlainText({ type: "custom_message", content: 42 })).toBe("");
+	it("a custom message's unusable content renders without throwing", () => {
 		expect(serializeBranchEntries([{ type: "custom_message", customType: "hook", content: 42 }])).toBe(
 			"[Custom (hook) @ ????-??-?? ??:??]: ",
 		);
@@ -554,7 +467,6 @@ describe("defensive entry shapes — payload assembly never throws and never emi
 
 	it("a branch summary whose summary is not a string contributes nothing", () => {
 		expect(serializeBranchEntries([{ type: "branch_summary", summary: 42 }])).toBe("");
-		expect(sourceEntryPlainText({ type: "branch_summary", summary: 42 })).toBe("");
 	});
 
 	it("source-addressed serialization skips what it cannot address or render", () => {

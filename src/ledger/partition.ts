@@ -135,16 +135,6 @@ export function unitTokens(unit: CanonicalUnit): number {
 	return total;
 }
 
-/**
- * Tiny-unit verbatim threshold (owner band ~100–150 tok): a unit under this mechanical
- * dispatch-layer constant is recorded as a verbatim observation WITHOUT launching an
- * observer — zero LLM cost, zero attempt slots, deterministic content. The band stays tight
- * because verbatim of larger units is pool bloat (the ledger's distilled observations
- * average ~74 tok); tiny units are the exception because their verbatim is observation-sized
- * anyway and the ledger's smallest observations are decision-critical one-liners.
- */
-export const VERBATIM_UNIT_TOKEN_THRESHOLD = 130;
-
 /** The latest valid pending marker (append-only supersession — branch order wins) for one
  * canonical unit end id. `undefined` means never attempted. Moved here from coverage.ts with
  * the unit scan (the pre-spawn tiering reads it); re-exported through the ledger index. */
@@ -175,8 +165,7 @@ export function dispatchTierFor(pending: ObservationsPendingEntryData | undefine
  * The one flag scan over the canonical partition — the fold that replaces the cursor.
  * Per unit, derived purely from the branch (+ the caller's in-flight overlay):
  *
- *  - observed: any recorded marker (observer commit or verbatim-tier record) exists at the
- *    unit's canonical end id.
+ *  - observed: any recorded marker exists at the unit's canonical end id.
  *  - pending / tier: the unit's latest attempt state (counters per unit id; empty passes
  *    consume the same slot as failures).
  *  - exhausted: attempt caps hit with no recorded marker — terminal, never re-dispatched.

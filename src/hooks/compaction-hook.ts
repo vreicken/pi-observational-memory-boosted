@@ -17,8 +17,8 @@ import {
 
 /**
  * Distinct, branch-resolved coversUpToId indices of committed chunk boundaries, ascending —
- * the OBSERVED canonical unit ends (a recorded — observer or verbatim — marker at the unit's
- * canonical end id). RE-BASED onto the unit scan (task 6090069b AC 6): coveredPrefix is gone;
+ * the OBSERVED canonical unit ends (a recorded marker at the unit's canonical end id).
+ * RE-BASED onto the unit scan (task 6090069b AC 6): coveredPrefix is gone;
  * "covered" is the scan's `observed` flag. Used as the coverage proxy for the /om:compact
  * emptiness pre-check (approximate by design): an observed unit boundary is the cheapest
  * proxy for "the projection would hold observations".

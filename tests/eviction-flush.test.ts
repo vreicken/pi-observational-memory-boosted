@@ -483,9 +483,9 @@ describe("observer commit selects eviction candidates from the exact committed s
 		// [u2,tail]) under the glue-all combinator, and these tests pin the commit→eviction
 		// coupling for exactly ONE committed slice.
 		runtime.config.observerConcurrency = 1;
-		// Batch budget floor (task 59dcd1f8): every unit is a "monster" over a 1-token budget →
-		// solo runs only, so these tests keep pinning the commit→eviction coupling for exactly
-		// ONE committed slice (unit 2 stays pending behind the single concurrency slot).
+		// Batch budget trigger (task 59dcd1f8): every unit crosses a 1-token budget on arrival →
+		// one-unit runs only, so these tests keep pinning the commit→eviction coupling for
+		// exactly ONE committed slice (unit 2 stays pending behind the single concurrency slot).
 		runtime.config.dispatchBatchTokens = 1;
 		// Floor off: these tests pin the ungated dispatch/eviction behavior; the floor has its own suite.
 		runtime.config.observeFromTokens = 0;

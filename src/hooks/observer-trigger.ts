@@ -3,7 +3,6 @@ import { modelChainFor, resolveLimits, sessionContextWindow, type ConfiguredMode
 import { assignObservationTimestamps } from "../ids.js";
 import { estimateStringTokens } from "../tokens.js";
 import {
-	VERBATIM_UNIT_TOKEN_THRESHOLD,
 	evictableSpansInSlice,
 	foldLedger,
 	inFlightUnitIdsOf,
@@ -14,15 +13,12 @@ import {
 	rawTokensAfterIndex,
 	scanUnitFlags,
 	serializeSourceAddressedBranchEntries,
-	sourceEntryPlainText,
-	truncateRecordContent,
 	unitTokens,
 	OM_COST,
 	OM_OBSERVATIONS_PENDING,
 	OM_OBSERVATIONS_RECORDED,
 	type CanonicalUnit,
 	type Entry,
-	type ObservationsRecordedEntryData,
 	type PendingAttemptTier,
 	type PendingOutcome,
 	type UnitFlag,
@@ -116,51 +112,6 @@ function bookkeepFailedAttempt(
 	if (next) pi.appendEntry(OM_OBSERVATIONS_PENDING, next);
 }
 
-/** Verbatim-tier labels per source entry kind (the first entry's kind labels a tiny unit). */
-function verbatimLabel(entry: Entry): string {
-	const role = (entry.message as { role?: string } | undefined)?.role;
-	if (entry.type === "branch_summary") return "Branch summary";
-	if (entry.type === "custom_message") return "Custom message";
-	if (role === "toolResult") return "Tool result";
-	if (role === "assistant") return "Assistant message";
-	return "User message";
-}
-
-function flattenSingleLine(text: string): string {
-	return text.replace(/\s+/g, " ").trim();
-}
-
-/**
- * The tiny-unit verbatim observation: deterministic, labelled content, no LLM call.
- * Labelled by the unit's first entry kind; the unit's entries' plain texts joined so a
- * multi-entry tiny unit stays one single-line observation (validator: no raw newlines).
- */
-function verbatimContent(unit: CanonicalUnit): string {
-	const parts: string[] = [];
-	for (const entry of unit.entries) parts.push(flattenSingleLine(sourceEntryPlainText(entry)));
-	return truncateRecordContent(`${verbatimLabel(unit.entries[0])}: ${parts.filter(Boolean).join(" | ")}`);
-}
-
-/**
- * Record one tiny unit as a verbatim observation, synchronously — no spawn, no pending
- * marker, no attempt slot consumed. Commits an ordinary `om.observations.recorded` marker
- * keyed at the unit's canonical end id, which makes the unit "observed" per the flag scan
- * automatically (perfect dedupe across re-observation: verbatim content is deterministic,
- * and the fold is first-valid-record-wins).
- */
-function recordVerbatimUnit(pi: ExtensionAPI, runtime: Runtime, branch: Entry[], unit: CanonicalUnit): void {
-	const used = foldLedger(branch).observationsByTimestamp.keys();
-	const content = verbatimContent(unit);
-	const [observation] = assignObservationTimestamps(
-		[{ timestamp: nowTimestamp(), content }],
-		{ used, fallbackAnchor: branch[unit.endIndex].timestamp },
-	);
-	const data = { observations: observation ? [observation] : [], coversUpToId: unit.endId } satisfies ObservationsRecordedEntryData;
-	if (data.observations.length === 0) return;
-	pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
-	runtime.status.workerDone(`verbatim-${unit.endId}`, 1);
-}
-
 // ── Batch dispatch (task 59dcd1f8) ────────────────────────────────────────────
 
 /**
@@ -170,71 +121,51 @@ function recordVerbatimUnit(pi: ExtensionAPI, runtime: Runtime, branch: Entry[],
  * (a 350k monster unit serializes to ~2.6k stubbed and must batch on its real rendered
  * mass). Omitting the borrow block makes sizing ORDER-INDEPENDENT (the estimate does not
  * depend on which unit happens to follow); the under-estimate is bounded by one assessment
- * block and is absorbed by the atomic-overshoot rule.
+ * block and is absorbed by the trigger's overshoot.
  */
 function serializedUnitTokens(unit: CanonicalUnit): number {
 	return estimateStringTokens(serializeSourceAddressedBranchEntries(unit.entries).text);
 }
 
-/** One dispatch decision for a boundary event: a batch (≥2 whole units, one run) or a
- * single-unit run via the ordinary path. */
-type DispatchPlan =
-	| { kind: "batch"; units: CanonicalUnit[] }
-	| { kind: "solo"; unit: CanonicalUnit };
+/** One dispatch decision for a boundary event: the run's WHOLE canonical units, oldest-first. */
+type DispatchRun = CanonicalUnit[];
 
 /**
- * Greedy composition over ONE contiguous, tier-homogeneous run of dispatchable units
- * (oldest-first), under the resolved batch budget. AC 2/AC 5:
+ * Trigger-at-budget composition over ONE contiguous, tier-homogeneous run of selectable
+ * units (owner ruling 2026-12-08, supersedes the earlier one-pending-solo, remainder-of-one
+ * and monster-exception rules — all deleted): accumulate OLDEST-FIRST; the moment the
+ * running serialized total REACHES the resolved budget, fire and close the run INCLUDING
+ * the unit that crossed it. Pending mass below the budget at the walk's end WAITS for the
+ * next boundary — nothing spawns, nothing consumed, no markers (pi retains the full raw
+ * history, so a quiet session's tail rides raw; accepted). There are NO special cases:
+ * a unit whose own serialized mass alone reaches the budget fires immediately as a
+ * one-unit run (an ordinary trigger on a one-unit segment, not a shape); a run over one
+ * unit occurs only when accumulation crosses mid-segment. Overshoot — the crossing unit
+ * can push the run past the budget — is the trigger's overshoot, not a cap violation.
  *
- *  - The run holding EXACTLY ONE unit dispatches via the ORDINARY single-unit path
- *    immediately — there is nothing to batch with; tip latency unchanged (not a batch).
- *  - Atomic overshoot (owner-approved): the first unit that pushes the running total over
- *    the budget is INCLUDED and the batch then closes; the next unit starts a new batch.
- *  - MONSTER exception (owner-approved, design point 4): a unit whose own serialized
- *    estimate alone exceeds the budget cannot join any batch and must be observed — it
- *    dispatches as its own single-unit run. Starving it is the only alternative; there is
- *    no starvation corner.
- *  - A batch of 1 as a GROUPING shape is banned (AC 2): the walk never emits one. A natural
- *    greedy remainder of one (a previous batch closed at overshoot and exactly one unit is
- *    left) dispatches via the ordinary single-unit path instead — same accounting, no batch
- *    framing for zero amortization.
- *
- * Batch composition is OPPORTUNISTIC and never durable (AC 8): it re-derives from the
- * currently-pending units + budget at every boundary, so a partially-succeeded batch's
- * remainder regroups; retries re-derive the same way. Sizing runs on the per-unit
- * serialization WITHOUT the borrow block (see serializedUnitTokens).
+ * Sizing runs on the per-unit serialization WITHOUT the borrow block (see
+ * serializedUnitTokens, AC 4): order-independent, the under-estimate bounded by one
+ * assessment block and absorbed by the overshoot. Batch composition is OPPORTUNISTIC and
+ * never durable (AC 8): it re-derives from the currently-pending units + budget at every
+ * boundary, so a partially-succeeded run's remainder regroups; /om:retry-obs stays
+ * per-unit solo and is deliberately unfloored (it never passes through here).
  */
-function planRunsForTierRun(units: { flag: UnitFlag; serializedTokens: number }[], budget: number): DispatchPlan[] {
-	if (units.length === 1) return [{ kind: "solo", unit: units[0].flag.unit }];
-
-	const plans: DispatchPlan[] = [];
+function planRunsForTierRun(units: { flag: UnitFlag; serializedTokens: number }[], budget: number): DispatchRun[] {
+	const runs: DispatchRun[] = [];
 	let current: CanonicalUnit[] = [];
 	let total = 0;
-	const flush = () => {
-		if (current.length === 0) return;
-		if (current.length === 1) plans.push({ kind: "solo", unit: current[0] });
-		else plans.push({ kind: "batch", units: current });
-		current = [];
-		total = 0;
-	};
 	for (const { flag, serializedTokens } of units) {
-		if (serializedTokens > budget) {
-			// Monster unit: flush the open batch, then dispatch it as its own run.
-			flush();
-			plans.push({ kind: "solo", unit: flag.unit });
-			continue;
-		}
-		if (total + serializedTokens > budget) {
-			// Atomic overshoot: include the overshooting unit, then close.
-			current.push(flag.unit);
-			flush();
-			continue;
-		}
 		current.push(flag.unit);
 		total += serializedTokens;
+		if (total >= budget) {
+			// Trigger: the crossing unit is INCLUDED; the next unit starts a fresh run.
+			runs.push(current);
+			current = [];
+			total = 0;
+		}
 	}
-	flush();
-	return plans;
+	// A leftover below the budget simply waits — never fired, never consumed.
+	return runs;
 }
 
 /**
@@ -244,27 +175,25 @@ function planRunsForTierRun(units: { flag: UnitFlag; serializedTokens: number }[
  * in-flight AND settled). Already-observed units are NEVER re-dispatched by the ordinary
  * loop — no exceptions; exhausted units are honest accounting (manual rescue via
  * /om:retry-obs); a tier-2 unit with no session model at this boundary is skipped (its
- * pacing is untouched). Tiny units under the verbatim threshold are recorded synchronously
- * without launching an observer (no LLM cost, no attempt slot).
+ * pacing is untouched).
  *
- * Batch layer (task 59dcd1f8): dispatchable units are grouped into CONTIGUOUS,
- * TIER-HOMOGENEOUS runs — the walk breaks at any non-selectable unit (observed / verbatim /
- * terminal / in-flight / unsettled / model-less-fallback gap) and at a tier line — and each
- * run is composed into batch plans by planRunsForTierRun under the resolved batch budget
- * (min(dispatchBatchTokens, dispatchBatchPercent% × window), AC 3). A batch is a contiguous
- * run of WHOLE canonical units serialized into ONE observer payload; units are never merged
- * into a synthetic super-unit — unit ids, markers, attempt accounting, the compaction scan
- * and gap notices stay per-unit. Concurrency counts RUNS: up to observerConcurrency batch
- * plans dispatch per boundary event (slots checked per plan; a plan beyond the slots waits
- * for the next boundary and regroups then — composition is never durable).
+ * Batch layer (task 59dcd1f8): selectable units are grouped into CONTIGUOUS,
+ * TIER-HOMOGENEOUS runs — the walk breaks at any non-selectable unit (observed / terminal /
+ * in-flight / unsettled / model-less-fallback gap) and at a tier line — and each run is
+ * composed by planRunsForTierRun under the resolved batch budget
+ * (min(dispatchBatchTokens, dispatchBatchPercent% × window), AC 3). The budget is the
+ * TRIGGER (owner ruling 2026-12-08): a run fires when its accumulated serialized mass
+ * reaches it, closing at the crossing unit; below it nothing spawns. A batch is a
+ * contiguous run of WHOLE canonical units serialized into ONE observer payload; units are
+ * never merged into a synthetic super-unit — unit ids, markers, attempt accounting, the
+ * compaction scan and gap notices stay per-unit. Concurrency counts RUNS: up to
+ * observerConcurrency runs dispatch per boundary event (slots checked per run; a run
+ * beyond the slots waits for the next boundary and regroups then — composition is never
+ * durable).
  *
- * Event ordering (AC 10): the verbatim tier is recorded BEFORE the grouping walk reads the
- * flags, so a same-event-recorded verbatim unit is already observed when the walk runs and
- * splits the contiguity — units on both sides of it land in different batches.
- *
- * Dispatch trigger: the engagement floor (unchanged semantics) + the existence of dispatchable
- * settled units. No backlog threshold, no chunkTokens — the partition is kind-derived and
- * config-immune. Resume-safe: after restart everything re-derives from the branch.
+ * Dispatch trigger: the engagement floor (unchanged semantics) + the batch budget above.
+ * No backlog threshold, no chunkTokens — the partition is kind-derived and config-immune.
+ * Resume-safe: after restart everything re-derives from the branch.
  */
 export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx: TriggerCtx): void {
 	if (!runtime.enabled || runtime.config.passive) return;
@@ -293,52 +222,38 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 	// showStatus() to replace the previous line — only the last toast would survive.
 	const startToastLines: string[] = [];
 
+	// ONE flag scan over the live branch (the verbatim tier's two-pass ordering is GONE —
+	// owner reversal 2026-12-08: tiny units are ordinary selectable units; the stale-snapshot
+	// QA finding routed to this deletion). Nothing appends between the scan and the dispatch
+	// loop — the whole walk is synchronous — so the snapshot is live throughout.
 	const branch = sessionManager.getBranch();
 	const flags = scanUnitFlags(branch, inFlightUnitIdsOf(runtime.observersInFlight.values()));
-
-	// Pass 1 — the verbatim tier, recorded synchronously BEFORE the grouping walk reads the
-	// flags (AC 10). Same dispatchable filter as today: a tier-2 tiny unit without a session
-	// model waits like any other tier-2 unit (its pacing is untouched).
-	for (const flag of flags) {
-		if (flag.observed) continue;
-		if (flag.inFlight) continue;
-		if (!flag.unit.settled) continue;
-		if (flag.tier === "terminal") continue;
-		if (flag.tier === "fallback" && !ctx.model) continue;
-		if (unitTokens(flag.unit) < VERBATIM_UNIT_TOKEN_THRESHOLD) {
-			recordVerbatimUnit(pi, runtime, branch, flag.unit);
-		}
-	}
-
-	// Pass 2 — re-derive the flags (verbatim units are now observed → contiguity gaps) and
-	// walk them oldest-first, splitting at every non-selectable unit and at tier lines.
-	const flags2 = scanUnitFlags(branch, inFlightUnitIdsOf(runtime.observersInFlight.values()));
-	// Batch budget, resolved for the CURRENT session model (AC 3): the fourth member of the
-	// resolveLimits min() family — unknown window → the dispatchBatchTokens absolute alone.
+	// Dispatch budget, resolved for the CURRENT session model (AC 3): the fourth member of
+	// the resolveLimits min() family — unknown window → the dispatchBatchTokens absolute
+	// alone. The budget is the TRIGGER, not a ceiling (see planRunsForTierRun).
 	const { batchBudget } = resolveLimits(runtime.config, { contextWindow: sessionContextWindow(ctx) });
 
 	let tierRun: { flag: UnitFlag; serializedTokens: number }[] = [];
 	let tierRunTier: "primary" | "fallback" | undefined;
 	const flushTierRun = () => {
 		if (tierRun.length === 0) return;
-		for (const plan of planRunsForTierRun(tierRun, batchBudget)) {
-			// Spawn slots count RUNS (design point 11): up to observerConcurrency batch plans
-			// per boundary event; a plan beyond the slots waits for the next boundary and
-			// regroups then — composition is never durable.
+		for (const run of planRunsForTierRun(tierRun, batchBudget)) {
+			// Spawn slots count RUNS (design point 11): up to observerConcurrency runs per
+			// boundary event; a run beyond the slots waits for the next boundary and regroups
+			// then — composition is never durable.
 			if (runtime.observerSlotsAvailable <= 0) break;
-			if (plan.kind === "solo") {
-				runtime.trackObserverTask(
-					// ctx.model/thinkingLevel are event-time snapshots (read before the task's
-					// first await below), so the tier-2 model bound here is the boundary's.
-					dispatchObserver(pi, runtime, ctx, plan.unit, tierRunTier!),
-				);
-				if (hasUI) startToastLines.push(`om: observer started (~${unitTokens(plan.unit).toLocaleString()} tok)`);
-			} else {
-				runtime.trackObserverTask(dispatchObserverBatch(pi, runtime, ctx, plan.units, tierRunTier!));
-				if (hasUI) {
-					const rawTotal = plan.units.reduce((sum, u) => sum + unitTokens(u), 0);
+			runtime.trackObserverTask(
+				// ctx.model/thinkingLevel are event-time snapshots (read before the task's
+				// first await below), so the tier-2 model bound here is the boundary's.
+				dispatchObserverBatch(pi, runtime, ctx, run, tierRunTier!),
+			);
+			if (hasUI) {
+				if (run.length === 1) {
+					startToastLines.push(`om: observer started (~${unitTokens(run[0]).toLocaleString()} tok)`);
+				} else {
+					const rawTotal = run.reduce((sum, u) => sum + unitTokens(u), 0);
 					startToastLines.push(
-						`om: observer started (units ${plan.units[0].index}-${plan.units[plan.units.length - 1].index} as one batch, ~${rawTotal.toLocaleString()} tok)`,
+						`om: observer started (units ${run[0].index}-${run[run.length - 1].index} as one batch, ~${rawTotal.toLocaleString()} tok)`,
 					);
 				}
 			}
@@ -346,10 +261,10 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 		tierRun = [];
 		tierRunTier = undefined;
 	};
-	for (const flag of flags2) {
-		// The dispatchable filter (identical semantics to the pre-batch hunter): observed,
-		// in-flight, unsettled, terminal and model-less-fallback units are NOT selectable —
-		// each is a contiguity gap that closes the open batch before it.
+	for (const flag of flags) {
+		// The selectable filter: observed, in-flight, unsettled, terminal and
+		// model-less-fallback units are NOT selectable — each is a contiguity gap that
+		// closes the open batch before it.
 		if (flag.observed || flag.inFlight || !flag.unit.settled) {
 			flushTierRun();
 			continue;

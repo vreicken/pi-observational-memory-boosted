@@ -5,7 +5,6 @@ import {
 	partitionBranch,
 	scanUnitFlags,
 	unitTokens,
-	VERBATIM_UNIT_TOKEN_THRESHOLD,
 } from "../src/ledger/index.js";
 import {
 	assistantToolCallMessage,
@@ -234,17 +233,12 @@ describe("scanUnitFlags — the fold (AC 2)", () => {
 	});
 });
 
-describe("tiny-unit verbatim tier boundary (AC 9(g)) — threshold constant", () => {
-	it("the threshold sits in the owner's 100–150 tok band", () => {
-		expect(VERBATIM_UNIT_TOKEN_THRESHOLD).toBeGreaterThanOrEqual(100);
-		expect(VERBATIM_UNIT_TOKEN_THRESHOLD).toBeLessThanOrEqual(150);
-	});
-
-	it("a tiny 'yep' unit is under the threshold; a real turn's unit is over it", () => {
+describe("unit mass ordering (unitTokens stays a dispatch-layer estimate)", () => {
+	it("a tiny 'yep' unit is small; a real turn's unit is big", () => {
 		const tiny = partitionBranch([rawMessage("u1", "yep")]);
-		expect(unitTokens(tiny[0])).toBeLessThan(VERBATIM_UNIT_TOKEN_THRESHOLD);
+		expect(unitTokens(tiny[0])).toBeLessThan(130);
 		const big = partitionBranch([rawMessage("u1", "x".repeat(1000))]);
-		expect(unitTokens(big[0])).toBeGreaterThan(VERBATIM_UNIT_TOKEN_THRESHOLD);
+		expect(unitTokens(big[0])).toBeGreaterThan(130);
 	});
 });
 
