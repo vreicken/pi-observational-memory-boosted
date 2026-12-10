@@ -92,4 +92,55 @@ describe("Runtime.ensureConfig — the master cwd workerExtensions resolution de
 		expect(runtime.masterCwd).toBe(cwd);
 		expect(runtime.config.workerExtensions).toEqual(["./vendor/provider-ext"]);
 	});
+
+	it("reloadConfig replaces the cached config (the /om:reconnect-providers path)", () => {
+		// ensureConfig caches, so an external writer's new whitelist would only apply next
+		// session without this path — and every existing test-side use of reloadConfig is a spy,
+		// which pins the CALL rather than the reload.
+		writeSettings({ workerExtensions: ["./before-ext"] });
+		const runtime = new Runtime();
+		runtime.ensureConfig(cwd);
+		expect(runtime.config.workerExtensions).toEqual(["./before-ext"]);
+
+		// The props the trigger suites inject directly are not involved: reloadConfig re-reads
+		// the settings layer, so the new whitelist is what the next spawn resolves.
+		writeSettings({ workerExtensions: ["./after-ext"] });
+		runtime.reloadConfig(cwd);
+
+		expect(runtime.configLoaded).toBe(true);
+		expect(runtime.masterCwd).toBe(cwd);
+		expect(runtime.config.workerExtensions).toEqual(["./after-ext"]);
+	});
+});
+
+describe("Runtime.abortAllWorkers — session shutdown aborts every observer registration", () => {
+	it("aborts each in-flight run's controller and clears the map, whatever its unit list", () => {
+		// A dispatch batch registers ONE entry whose `unitIds` covers several units (task
+		// 59dcd1f8 AC 9). abortAllWorkers reads only the controller, so the reshaped value must
+		// not lose an abort — every registered run is cancelled, batch or solo.
+		const runtime = new Runtime();
+		const solo = new AbortController();
+		const batch = new AbortController();
+		runtime.observersInFlight.set("obs-solo", { controller: solo, unitIds: ["t1"], tier: "primary" });
+		runtime.observersInFlight.set("obs-batch", { controller: batch, unitIds: ["t2", "t3", "t4"], tier: "fallback" });
+
+		runtime.abortAllWorkers();
+
+		expect(solo.signal.aborted).toBe(true);
+		expect(batch.signal.aborted).toBe(true);
+		expect(runtime.observersInFlight.size).toBe(0);
+		expect(runtime.inFlightObserverUnitIds().size).toBe(0);
+	});
+	it("also aborts and clears the consolidator run", () => {
+		const runtime = new Runtime();
+		const controller = new AbortController();
+		runtime.consolidatorController = controller;
+		runtime.consolidatorInFlight = true;
+
+		runtime.abortAllWorkers();
+
+		expect(controller.signal.aborted).toBe(true);
+		expect(runtime.consolidatorController).toBeUndefined();
+		expect(runtime.consolidatorInFlight).toBe(false);
+	});
 });
