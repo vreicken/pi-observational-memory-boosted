@@ -465,6 +465,43 @@ describe("defensive entry shapes — payload assembly never throws and never emi
 		);
 	});
 
+	it("a thinking block that is not renderable is skipped silently — no placeholder, no leak", () => {
+		// The payload path asks for thinking explicitly (`includeThinking: true`), so the skip
+		// branch is the non-renderable case: a thinking value that is not a string. It must
+		// contribute NOTHING — not a placeholder, and certainly not the value. This branch lost
+		// its only test when the tiny-unit verbatim tier (and its serializer) was deleted; the
+		// payload path still runs it, so it is pinned here instead.
+		const nonStringThinking = rawMessage("a1", "", {
+			message: {
+				role: "assistant",
+				content: [{ type: "thinking", thinking: { private: "deliberation" } }, { type: "text", text: "after" }],
+			} as never,
+		});
+		expect(serializeBranchEntries([nonStringThinking])).toBe("[Assistant @ ????-??-?? ??:??]: after");
+
+		// A thinking-only entry renders no body at all, so it is dropped rather than label-only.
+		const thinkingOnly = rawMessage("a2", "", {
+			message: { role: "assistant", content: [{ type: "thinking", thinking: 42 }] } as never,
+		});
+		const rendered = serializeBranchEntries([thinkingOnly]);
+		expect(rendered).toBe("");
+		expect(rendered).not.toContain("non-text content omitted");
+	});
+
+	it("a user message's content kinds all render without throwing or inventing text", () => {
+		// User content is typed as a block array, but the payload renderer also receives string
+		// and null/absent content from real branches; the user line is the one place raw user
+		// words reach the observer, so each kind is pinned.
+		const asString = rawMessage("u1", "", { message: { role: "user", content: "plain string content" } as never });
+		expect(serializeBranchEntries([asString])).toBe("[User @ ????-??-?? ??:??]: plain string content");
+
+		const asNull = rawMessage("u2", "", { message: { role: "user", content: null } as never });
+		expect(serializeBranchEntries([asNull])).toBe("[User @ ????-??-?? ??:??]: ");
+
+		const asNumber = rawMessage("u3", "", { message: { role: "user", content: 42 } as never });
+		expect(serializeBranchEntries([asNumber])).toBe("[User @ ????-??-?? ??:??]: ");
+	});
+
 	it("a branch summary whose summary is not a string contributes nothing", () => {
 		expect(serializeBranchEntries([{ type: "branch_summary", summary: 42 }])).toBe("");
 	});
