@@ -54,6 +54,15 @@ function isCoveredAtOrBefore(
  * Fold active observations whose source coverage lies at-or-before `boundary`, in
  * first-valid-record-wins order, with folded drops applied. Observations whose source lies
  * after the boundary (e.g. inside the verbatim compaction tail) are excluded automatically.
+ *
+ * Drop tombstones subtract POSITION-INDEPENDENTLY (task 0f61db18 AC 1, Fix B): every valid
+ * `om.observations.dropped` entry on the branch tombstones its timestamps at every fold
+ * boundary, regardless of where the drop's own `coversUpToId` resolves. This aligns the
+ * projection with foldLedger and promotableObservations ("drops never figure in coverage
+ * semantics"). The position-gated form was the loop's fuel (incident 01a257d1): the
+ * consolidator keys drops at the branch TIP (`lastSourceEntryId`), so a deep compaction
+ * cutoff sat rootward of every drop and rendered 2,073 loop-era observations that a
+ * drop-aware fold counts as 449.
  */
 function foldProjection(entries: Entry[], boundary: ProjectionBoundary): Projection {
 	const indexes = entryIndexById(entries);
@@ -71,7 +80,7 @@ function foldProjection(entries: Entry[], boundary: ProjectionBoundary): Project
 			}
 			continue;
 		}
-		if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaryIdx)) {
+		if (isObservationsDroppedEntry(entry)) {
 			for (const timestamp of entry.data.observationTimestamps) dropped.add(timestamp);
 		}
 	}
