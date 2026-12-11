@@ -210,7 +210,7 @@ describe("unresolvedCliffs — grandfathered, read-only (AC 4 retention)", () =>
 	});
 });
 
-describe("promotableObservations — re-based onto the unit scan (AC 7)", () => {
+describe("promotableObservations — gated on the positional coverage scan (AC 7)", () => {
 	it("an observation is promotable iff its originating unit is observed AND every earlier unit is observed-or-exhausted", () => {
 		const branch = [
 			...unit("a"), // unit 0
@@ -260,7 +260,7 @@ describe("promotableObservations — re-based onto the unit scan (AC 7)", () => 
 	});
 
 	it("an exhausted earlier unit does NOT gate promotion, even while a manual retry may later record it", () => {
-		// promotableObservations has no overlay input (AC 7's rule has no in-flight term) — this
+		// promotableObservations has no overlay input (the promotion rule has no in-flight term) — this
 		// test pins the REAL behavior: an exhausted unit a does not block promotion, even while
 		// a manual retry may later record it. The gap-notice/compaction layer owns in-flight
 		// sensitivity, not promotion.
@@ -273,9 +273,9 @@ describe("promotableObservations — re-based onto the unit scan (AC 7)", () => 
 		expect(result.observations.map((o) => o.timestamp)).toEqual(["2026-05-02T10:00:02"]);
 	});
 
-	it("grandfathered markers at non-unit ends attribute to the unit containing their covers index", () => {
+	it("grandfathered markers at non-unit ends contribute NO coverage — the watermark stays at the root", () => {
 		// Cursor-era session: a recorded marker whose coversUpToId is NOT a canonical unit end
-		// (here: the user opener inside unit 0). It still counts as coverage for attribution.
+		// (here: the user opener inside unit 0).
 		const branch = [
 			...unit("a"),
 			...unit("b"),
@@ -285,9 +285,9 @@ describe("promotableObservations — re-based onto the unit scan (AC 7)", () => 
 			observationsRecordedEntry("om-b", { observations: obs("02"), coversUpToId: "b" }),
 		);
 		const result = promotableObservations(branch);
-		// The marker at u-a attributes to unit 0 (contains u-a), but a grandfathered marker at a
-		// non-unit end does NOT make unit 0 observed per the scan (AC 9(b)) — so the cutoff sits
-		// at unit 0 and even its own observation stays behind the gate; unit 1 is gated a fortiori.
+		// Under the positional model a marker only covers when it ends at a settled atom end, so
+		// this one covers nothing: unit 0 stays an uncovered hole and the watermark is −1 — the
+		// gate sits at the root and nothing promotes (unit 1's marker is gated a fortiori).
 		expect(result.observations).toEqual([]);
 	});
 

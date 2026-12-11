@@ -903,6 +903,61 @@ describe("batch dispatch shapes (task 59dcd1f8, trigger-at-budget owner ruling 2
 		expect(chunkTextOf(1)).toContain("turn u3");
 		expect(chunkTextOf(1)).not.toContain("turn u1");
 	});
+
+	it("two holes separated by covered material accumulate into ONE multi-region run at the budget (AC 4)", async () => {
+		// Regions [u1..t1] and [u3..t3] are separated by covered unit 2, so they are two
+		// regions — and the budget groups REGIONS, not units: at budget 300 region 1 (~234 tok)
+		// accumulates, region 2 crosses the budget, and BOTH ride one run. This is the
+		// multi-region path (numbered fences, per-region claims); a per-unit budget never
+		// reaches it (the sibling test above fires one run per hole).
+		const branch = unitBranch(3, { observed: [2] });
+		const env = makeEnv({ branch, observerConcurrency: 4, dispatchBatchTokens: 300, fireInitialEvent: false });
+		env.event();
+
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+		const stdin = stdinOf(0);
+		// Numbered multi-chunk framing, one fence per region, oldest-first.
+		expect(stdin).toContain("Below are 2 chunks of a past conversation");
+		expect(stdin).toContain("BEGIN CONVERSATION CHUNK 1 OF 2");
+		expect(stdin).toContain("BEGIN CONVERSATION CHUNK 2 OF 2");
+		const chunks = batchChunkTextsOf(0);
+		expect(chunks).toHaveLength(2);
+		// Each fence holds EXACTLY its region's entries — no cross-region content (AC 4).
+		expect(chunks[0]).toContain("turn u1");
+		expect(chunks[0]).toContain("[Source entry id: t1]");
+		expect(chunks[0]).not.toContain("turn u2");
+		expect(chunks[0]).not.toContain("turn u3");
+		expect(chunks[1]).toContain("turn u3");
+		expect(chunks[1]).toContain("[Source entry id: t3]");
+		expect(chunks[1]).not.toContain("turn u1");
+		expect(chunks[1]).not.toContain("turn u2");
+		// ONE run claims BOTH regions (stable interval pairs, not moving end ids)...
+		expect([...env.runtime.observersInFlight.values()][0].intervals).toEqual([
+			{ fromId: "u1", toId: "t1" },
+			{ fromId: "u3", toId: "t3" },
+		]);
+		// ...counts as ONE run against the concurrency slots...
+		expect(env.runtime.observersInFlight.size).toBe(1);
+		// ...and surfaces its composition to /om:status.
+		expect(env.runtime.lastObserverBatch).toBe("2 regions as one batch");
+
+		// The batch's single result commits ONE marker PER REGION, each claiming exactly its own
+		// interval (whole-list semantics: the run's observations ride on every region's marker).
+		env.resultQueue = [{ observations: [{ timestamp: "2026-05-02T10:00:09", content: "both regions read" }] }];
+		await env.settle();
+		const recorded = env.appended
+			.filter((a) => a.customType === "om.observations.recorded")
+			.map((a) => a.data as { coversFromId?: string; coversUpToId: string; observations: unknown[] });
+		expect(recorded.map((r) => [r.coversFromId, r.coversUpToId])).toEqual([
+			["u1", "t1"],
+			["u3", "t3"],
+		]);
+		expect(recorded.every((r) => r.observations.length === 1)).toBe(true);
+
+		// Both regions are covered now: the next boundary finds nothing left to dispatch.
+		env.event();
+		expect(spawnWorker).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("chain inheritance across region growth (AC 8) — repeated failures on a growing open-span delta DO reach terminal", () => {

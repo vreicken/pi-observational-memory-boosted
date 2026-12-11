@@ -547,6 +547,66 @@ describe("registerStatusCommand — coverage cliff lines (T3 AC2c)", () => {
 	});
 });
 
+describe("registerStatusCommand — coverage-gap lines (AC 8: a terminal pending chain IS the gap record)", () => {
+	const body = "x".repeat(40);
+
+	/** Unit 1 covered by a marker, unit 2 exhausted (terminal chain), unit 3 fresh. */
+	function terminalGapBranch(): TestEntry[] {
+		return [
+			rawMessage("raw-1", body),
+			toolResultMessage("t-1", "ok"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t-1" }),
+			rawMessage("raw-2", body),
+			toolResultMessage("t-2", "ok"),
+			observationsPendingEntry("pending-2", { coversUpToId: "t-2", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+			rawMessage("raw-3", body),
+			toolResultMessage("t-3", "ok"),
+		];
+	}
+
+	it("renders one coverage-gap line per terminal chain, with a retry hint", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		registerStatusCommand(pi, runtime);
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => terminalGapBranch(), getEntries: () => [], getSessionId: () => "sess-1" },
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		const gaps = report.split("\n").filter((line) => line.includes("coverage gap:"));
+		expect(gaps).toHaveLength(1);
+		expect(gaps[0]).toContain("attempts exhausted; retry available via /om:retry-obs");
+	});
+
+	it("drops the line once the gap is re-observed (positional resolution, no record mutation)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		registerStatusCommand(pi, runtime);
+		const branch = [
+			...terminalGapBranch(),
+			// A manual retry (/om:retry-obs) committed a marker over the terminal region.
+			observationsRecordedEntry("om-retry", {
+				observations: [observation("2026-05-02T10:00:09")],
+				coversUpToId: "t-2",
+				coversFromId: "raw-2",
+			}),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		expect(notifications[0].message).not.toContain("coverage gap:");
+	});
+});
+
 describe("registerStatusCommand — engagement floor display", () => {
 	it("shows the engagement countdown on the observer-clock line while disengaged", async () => {
 		const { pi, commands } = makePi();
