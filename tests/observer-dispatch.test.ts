@@ -905,6 +905,62 @@ describe("batch dispatch shapes (task 59dcd1f8, trigger-at-budget owner ruling 2
 	});
 });
 
+describe("chain inheritance across region growth (AC 8) — repeated failures on a growing open-span delta DO reach terminal", () => {
+	/** Drive the region [u1..tN] to failure N times through the hunter (tier snapshots per event). */
+	async function failNTimes(n: number): Promise<Env> {
+		const env = makeEnv({ branch: unitBranch(1), model: { provider: "sess", id: "sess-model" }, fireInitialEvent: false });
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		for (let i = 0; i < n; i++) {
+			// The span grows before every failure — the chain must INHERIT, not reset.
+			env.branch.push(...unitEntries(i + 2));
+			env.event();
+			await env.settle();
+		}
+		return env;
+	}
+
+	it("the inherited counters reach the caps: 2 primary + 3 fallback failures terminalize the growing region", async () => {
+		// WITHOUT inheritance each re-keyed tip id would start fresh caps and never terminalize
+		// (the anti-storm mechanism this pins). WITH it, five failures exhaust the chain.
+		const env = await failNTimes(5);
+		const pendings = env.appended.filter((a) => a.customType === "om.observations.pending");
+		// Each failure re-keys the marker to the region's CURRENT end; the counters carry over.
+		const states = pendings.map((p) => p.data as { coversUpToId: string; primaryAttempts: number; fallbackAttempts: number });
+		expect(states[0]).toMatchObject({ coversUpToId: "t2", primaryAttempts: 1, fallbackAttempts: 0 });
+		expect(states[1]).toMatchObject({ coversUpToId: "t3", primaryAttempts: 2, fallbackAttempts: 0 });
+		expect(states[2]).toMatchObject({ coversUpToId: "t4", primaryAttempts: 2, fallbackAttempts: 1 });
+		expect(states[3]).toMatchObject({ coversUpToId: "t5", primaryAttempts: 2, fallbackAttempts: 2 });
+		expect(states[4]).toMatchObject({ coversUpToId: "t6", primaryAttempts: 2, fallbackAttempts: 3 });
+
+		// Terminal: the failed span is a durable gap record — the hunter never re-selects IT.
+		// The fresh tail after the gap still dispatches (a NEW chain, not a reset of the old).
+		env.branch.push(...unitEntries(7));
+		env.event();
+		expect(spawnWorker).toHaveBeenCalledTimes(6);
+		expect(chunkTextOf(5)).toContain("turn u7");
+		expect(chunkTextOf(5)).not.toContain("turn u1");
+		expect(chunkTextOf(5)).not.toContain("turn u6");
+		const { scanCoverage } = await import("../src/ledger/index.js");
+		const scan = scanCoverage(env.branch);
+		// The failed span is a gap record ending at the chain's last end id (t6).
+		expect(scan.gaps).toHaveLength(1);
+		expect(scan.gaps[0]).toMatchObject({ toOrd: scan.sourceIds.indexOf("t6") });
+		// The fresh tail after the gap is STILL dispatchable (the gap doesn't gate it).
+		expect(scan.dispatchable).toEqual([{ fromOrd: scan.sourceIds.indexOf("u7"), toOrd: scan.sourceIds.indexOf("t7") }]);
+	});
+
+	it("a sub-cap growing region stays dispatchable and inherits the chain's tier", async () => {
+		// Two failures (primary 2): the chain moves to the fallback tier; the grown region
+		// dispatches ON THE SESSION MODEL with the inherited counters — not from scratch.
+		const env = await failNTimes(2);
+		env.branch.push(...unitEntries(4));
+		env.event();
+		expect(spawnWorker).toHaveBeenCalledTimes(3);
+		const argv = vi.mocked(buildWorkerArgv).mock.calls[2][0] as { model: { provider: string; id: string } };
+		expect(argv.model).toEqual({ provider: "sess", id: "sess-model" });
+	});
+});
+
 describe("batch tier homogeneity (task 59dcd1f8 AC 5)", () => {
 	it("a region inherits the MOST-ADVANCED overlapping chain's tier — one tier per run, never mixed", async () => {
 		// u1 fresh, u2 with primary exhausted (fallback tier), u3 fresh — but positionally they
