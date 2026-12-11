@@ -62,7 +62,8 @@ function makeEnv(branch: TestEntry[], overrides: Partial<Config> = {}, gauge?: n
 		getContextUsage: () => (gauge === undefined ? undefined : { tokens: gauge, contextWindow: WINDOW }),
 		model: { provider: "sess", id: "sess-model", contextWindow: WINDOW },
 	};
-	return { runtime, ctx };
+	const pi = { appendEntry: vi.fn(), on: vi.fn() };
+	return { runtime, ctx, pi };
 }
 
 beforeEach(() => {
@@ -75,9 +76,9 @@ const spawns = () => vi.mocked(spawnWorker).mock.calls.length;
 describe("agent_end — moment 1 (trivial minimum, in-flight skip)", () => {
 	it("dispatches the open tip's uncovered delta at/above the trivial minimum", async () => {
 		const branch = bigUnit("a");
-		const { runtime, ctx } = makeEnv(branch);
+		const { runtime, ctx, pi } = makeEnv(branch);
 		vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
-		await dispatchTipDeltaOnAgentEnd({} as never, runtime, ctx as never);
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(1);
 		// The marker claims the delta's interval.
@@ -86,18 +87,18 @@ describe("agent_end — moment 1 (trivial minimum, in-flight skip)", () => {
 
 	it("skips a NEAR-EMPTY delta (below the trivial minimum) — the residual waits, blocks nothing", async () => {
 		const branch = [rawMessage("u-small", "y".repeat(100)), toolResultMessage("t-small", "out")];
-		const { runtime, ctx } = makeEnv(branch);
-		await dispatchTipDeltaOnAgentEnd({} as never, runtime, ctx as never);
+		const { runtime, ctx, pi } = makeEnv(branch);
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(0);
 	});
 
 	it("skips while a tip run is in flight — the residual waits for the next boundary", async () => {
 		const branch = bigUnit("a");
-		const { runtime, ctx } = makeEnv(branch);
+		const { runtime, ctx, pi } = makeEnv(branch);
 		// An in-flight run claims the tip region: agent_end must not double-dispatch it.
 		runtime.observersInFlight.set("obs-1", { controller: new AbortController(), intervals: [{ fromId: "u-a", toId: "t-a" }], tier: "primary" });
-		await dispatchTipDeltaOnAgentEnd({} as never, runtime, ctx as never);
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(0);
 	});
@@ -106,8 +107,8 @@ describe("agent_end — moment 1 (trivial minimum, in-flight skip)", () => {
 describe("turn_end — the four-quadrant grid (AC 5 quadrant pin)", () => {
 	it("Q1: gauge below the line ∧ delta below the floor → no dispatch", async () => {
 		const branch = bigUnit("a");
-		const { runtime, ctx } = makeEnv(branch, {}, 10_000); // deep below the ~130k line
-		await dispatchTipDeltaOnTurnEnd({} as never, runtime, ctx as never);
+		const { runtime, ctx, pi } = makeEnv(branch, {}, 10_000); // deep below the ~130k line
+		await dispatchTipDeltaOnTurnEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(0);
 	});
@@ -115,8 +116,8 @@ describe("turn_end — the four-quadrant grid (AC 5 quadrant pin)", () => {
 	it("Q2 (freshness OFF, the default): gauge below the line ∧ delta at/above the floor → no dispatch — respect the spin", async () => {
 		const branch = bigUnit("a"); // ~3k serialized, below the 5k floor anyway…
 		const bigger = [...bigUnit("a"), ...bigUnit("b")]; // ~6k serialized ≥ the floor
-		const { runtime, ctx } = makeEnv(bigger, {}, 10_000);
-		await dispatchTipDeltaOnTurnEnd({} as never, runtime, ctx as never);
+		const { runtime, ctx, pi } = makeEnv(bigger, {}, 10_000);
+		await dispatchTipDeltaOnTurnEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(0);
 		void branch;
@@ -124,34 +125,34 @@ describe("turn_end — the four-quadrant grid (AC 5 quadrant pin)", () => {
 
 	it("Q2 (freshness ON): the same shape dispatches at ≥ the floor with no gauge condition", async () => {
 		const bigger = [...bigUnit("a"), ...bigUnit("b")]; // ~6k serialized ≥ the 5k floor
-		const { runtime, ctx } = makeEnv(bigger, { tipDispatchFreshnessLane: true }, 10_000);
+		const { runtime, ctx, pi } = makeEnv(bigger, { tipDispatchFreshnessLane: true }, 10_000);
 		vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
-		await dispatchTipDeltaOnTurnEnd({} as never, runtime, ctx as never);
+		await dispatchTipDeltaOnTurnEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(1);
 	});
 
 	it("Q3: gauge at/above the line ∧ delta below the floor → NO dispatch — the minimum is never waived", async () => {
 		const branch = [rawMessage("u-small", "y".repeat(4000)), toolResultMessage("t-small", "out")]; // ~1k serialized
-		const { runtime, ctx } = makeEnv(branch, {}, 160_000); // deep past the ~130k line
-		await dispatchTipDeltaOnTurnEnd({} as never, runtime, ctx as never);
+		const { runtime, ctx, pi } = makeEnv(branch, {}, 160_000); // deep past the ~130k line
+		await dispatchTipDeltaOnTurnEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(0);
 	});
 
 	it("Q4: gauge at/above the line ∧ delta at/above the floor → dispatch", async () => {
 		const bigger = [...bigUnit("a"), ...bigUnit("b")]; // ~6k serialized ≥ the floor
-		const { runtime, ctx } = makeEnv(bigger, {}, 160_000);
+		const { runtime, ctx, pi } = makeEnv(bigger, {}, 160_000);
 		vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
-		await dispatchTipDeltaOnTurnEnd({} as never, runtime, ctx as never);
+		await dispatchTipDeltaOnTurnEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(1);
 	});
 
 	it("a null gauge turns the forced lane OFF (never churn-derived, no raw-token fallback — W8)", async () => {
 		const bigger = [...bigUnit("a"), ...bigUnit("b")];
-		const { runtime, ctx } = makeEnv(bigger, {}, null); // gauge null → lane off
-		await dispatchTipDeltaOnTurnEnd({} as never, runtime, ctx as never);
+		const { runtime, ctx, pi } = makeEnv(bigger, {}, null); // gauge null → lane off
+		await dispatchTipDeltaOnTurnEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(spawns()).toBe(0);
 	});
