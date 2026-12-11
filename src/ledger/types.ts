@@ -78,6 +78,15 @@ export type Observation = {
 export type ObservationsRecordedEntryData = {
 	observations: Observation[];
 	coversUpToId: string;
+	/**
+	 * Positional coverage (task 0f61db18): the payload's FIRST source entry id — the marker
+	 * covers the interval `[coversFromId, coversUpToId]`. Optional for LEGACY shapes only:
+	 * absent → the uniform fallback rule applies (the coverage scan decides, no migration
+	 * machinery — owner ruling 2026-12-11): a `coversUpToId` resolving to a canonical unit
+	 * end covers that unit's span; any other legacy shape contributes no coverage.
+	 * Tip-lane and region dispatches always commit it.
+	 */
+	coversFromId?: string;
 };
 
 export type ObservationsDroppedEntryData = {
@@ -176,7 +185,10 @@ export function isObservationsRecordedData(value: unknown): value is Observation
 		Array.isArray(value.observations) &&
 		value.observations.length > 0 &&
 		value.observations.every(isObservation) &&
-		isNonEmptyString(value.coversUpToId)
+		isNonEmptyString(value.coversUpToId) &&
+		// coversFromId is the positional coverage start (task 0f61db18 AC 3) — optional for
+		// legacy shapes; when present it must be a non-empty entry id.
+		(value.coversFromId === undefined || isNonEmptyString(value.coversFromId))
 	);
 }
 
@@ -287,9 +299,10 @@ export function isObservationsCliffEntry(entry: Entry): entry is Entry & {
 export function buildObservationsRecordedData(
 	observations: Observation[],
 	coversUpToId: string,
+	coversFromId?: string,
 ): ObservationsRecordedEntryData | undefined {
 	if (observations.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
-	return { observations, coversUpToId };
+	return { observations, coversUpToId, ...(isNonEmptyString(coversFromId) ? { coversFromId } : {}) };
 }
 
 export function buildObservationsDroppedData(

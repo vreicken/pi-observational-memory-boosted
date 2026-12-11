@@ -1,5 +1,6 @@
 export * from "./types.js";
 export * from "./coverage.js";
+export * from "./coverage-scan.js";
 export * from "./partition.js";
 export * from "./eviction.js";
 export * from "./fold.js";

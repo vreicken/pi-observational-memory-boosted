@@ -576,9 +576,9 @@ describe("/om:retry-obs — the catch-22 regression (AC7, unit-scanned)", () => 
 		const flags = scanUnitFlags(branch);
 		expect(flags[0].observed).toBe(true);
 		expect(promotableObservations(branch).observations.map((o) => o.timestamp)).toEqual([
+			expect.any(String), // the retry's own observation — its marker ends at the branch head, so coverage order drains it first
 			"2026-05-02T10:00:02",
 			"2026-05-02T10:00:03",
-			expect.any(String), // the retry's own observation is also promotable now
 		]);
 		expect(latestPendingAttemptFor(branch, "t-1")).toEqual({
 			coversUpToId: "t-1",

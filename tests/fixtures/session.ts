@@ -139,7 +139,7 @@ export function observation(timestamp: string, overrides: Partial<TestObservatio
 
 export function observationsRecordedEntry(
 	id: string,
-	args: { observations: TestObservation[]; coversUpToId: string },
+	args: { observations: TestObservation[]; coversUpToId: string; coversFromId?: string },
 	overrides: Partial<TestEntry> = {},
 ): TestEntry {
 	return {
