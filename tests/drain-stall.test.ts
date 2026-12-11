@@ -1,0 +1,232 @@
+import { describe, expect, it, vi, beforeEach } from "vitest";
+
+// The observer trigger spawns subprocesses; stubbed like the dispatch suite — no real runs.
+vi.mock("../src/spawn/launch.js", () => ({
+	spawnWorker: vi.fn(),
+	buildWorkerArgv: vi.fn((opts: { model: { provider: string; id: string }; kickoffPrompt: string }) => [
+		"--model",
+		`${opts.model.provider}/${opts.model.id}`,
+		"-p",
+		opts.kickoffPrompt,
+	]),
+	buildWorkerEnv: vi.fn((role: string, opts: { tier?: string }) => ({ OM_WORKER: role, OM_TIER: opts.tier })),
+}));
+vi.mock("../src/spawn/runs.js", () => ({
+	readObserverResult: vi.fn(),
+	readWorkerCost: vi.fn(),
+	runCostPath: vi.fn(() => "cost"),
+	runResultPath: vi.fn(() => "result"),
+}));
+
+import { spawnWorker } from "../src/spawn/launch.js";
+import { readWorkerCost } from "../src/spawn/runs.js";
+import { checkDrainStall, dispatchTipDeltaOnAgentEnd, evaluateObserverTriggers } from "../src/hooks/observer-trigger.js";
+import { Runtime } from "../src/runtime.js";
+import type { TestEntry } from "./fixtures/session.js";
+import {
+	observation,
+	observationsPendingEntry,
+	observationsRecordedEntry,
+	rawMessage,
+	toolResultMessage,
+} from "./fixtures/session.js";
+
+const body = "x".repeat(40); // 10 estimated tokens per message
+
+type NotifySpy = Array<{ message: string; level?: string }>;
+
+function makeCtx(branch: TestEntry[], opts: { getContextUsage?: () => { tokens: number | null } } = {}) {
+	const notifications: NotifySpy = [];
+	const runtime = new Runtime();
+	runtime.enabled = true;
+	runtime.configLoaded = true;
+	runtime.config.passive = false;
+	runtime.config.observeFromTokens = 0;
+	const ctx = {
+		hasUI: true,
+		ui: { notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }) },
+		sessionManager: { getBranch: () => [...branch], getEntries: () => [] },
+		getContextUsage: opts.getContextUsage ?? (() => undefined),
+		// The tier-2 fallback binds to the session model; without it a primary-exhausted chain
+		// aborts the dispatch before the spawn (honest, but useless for the streak pin).
+		model: { provider: "sess", id: "sess-model" },
+	};
+	// Appended ledger entries land on the persistent branch, like the real orchestrator's pi.
+	const pi = {
+		on: () => {},
+		appendEntry: (customType: string, data?: unknown) => {
+			branch.push({ type: "custom", id: `appended-${branch.length}`, parentId: null, timestamp: "x", customType, data } as unknown as TestEntry);
+		},
+	};
+	return { runtime, ctx, pi, notifications };
+}
+
+beforeEach(() => {
+	vi.clearAllMocks();
+	vi.mocked(readWorkerCost).mockReturnValue(undefined);
+});
+
+describe("AC 10 signature (a) — the drain-stall toast on the deterministic stall signature", () => {
+	/** Pool over threshold, promotable under it: unit 1 fails under cap (the hole), units 2–4 recorded with mass. */
+	function stalledBranch(): TestEntry[] {
+		const bigObservation = (ts: string) => observation(ts, { tokenCount: 6_000 });
+		return [
+			rawMessage("u1", body),
+			toolResultMessage("t1", "out"),
+			observationsPendingEntry("p1", { coversUpToId: "t1", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+			rawMessage("u2", body),
+			toolResultMessage("t2", "out"),
+			observationsRecordedEntry("om-2", { observations: [bigObservation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+			rawMessage("u3", body),
+			toolResultMessage("t3", "out"),
+			observationsRecordedEntry("om-3", { observations: [bigObservation("2026-05-02T10:00:03")], coversUpToId: "t3" }),
+			rawMessage("u4", body),
+			toolResultMessage("t4", "out"),
+			observationsRecordedEntry("om-4", { observations: [bigObservation("2026-05-02T10:00:04")], coversUpToId: "t4" }),
+		];
+	}
+
+	it("toasts ONCE per episode when the pool exceeds the threshold but the promotable mass gates it, with everything idle", () => {
+		const branch = stalledBranch();
+		const { runtime, ctx, notifications } = makeCtx(branch);
+		// The consolidator is idle and no observer is working; the pool (18k) sits above the
+		// consolidation threshold while the watermark stops at the under-cap hole (0 promotable).
+		checkDrainStall(runtime, ctx as never);
+		checkDrainStall(runtime, ctx as never);
+
+		const stalls = notifications.filter((n) => n.message.includes("drain stalled"));
+		expect(stalls).toHaveLength(1);
+		expect(stalls[0].level).toBe("warning");
+		expect(stalls[0].message).toContain("18,000 tok");
+		expect(stalls[0].message).toContain("0 tok is promotable");
+	});
+
+	it("does not fire when the consolidator is running or observers are in flight (not idle)", () => {
+		const branch = stalledBranch();
+		const { runtime, ctx, notifications } = makeCtx(branch);
+		runtime.consolidatorInFlight = true;
+		checkDrainStall(runtime, ctx as never);
+		expect(notifications.filter((n) => n.message.includes("drain stalled"))).toHaveLength(0);
+	});
+
+	it("clears when the condition clears — the hole resolves and the stall can re-arm later", () => {
+		const branch = stalledBranch();
+		const { runtime, ctx, notifications } = makeCtx(branch);
+		checkDrainStall(runtime, ctx as never);
+		expect(notifications.filter((n) => n.message.includes("drain stalled"))).toHaveLength(1);
+
+		// The hole resolves: a recorded marker covers unit 1 → the whole pool is promotable.
+		const resolved = [
+			...branch.slice(0, 3),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t1" }),
+			...branch.slice(3),
+		];
+		const cleared = makeCtx(resolved);
+		cleared.runtime.drainStallNotified = true;
+		checkDrainStall(cleared.runtime, cleared.ctx as never);
+		expect(cleared.notifications.filter((n) => n.message.includes("drain stalled"))).toHaveLength(0);
+		// Re-armable: a fresh stall after the cleared episode fires again (the else branch
+		// above reset the episode flag).
+		const again = makeCtx(stalledBranch());
+		checkDrainStall(again.runtime, again.ctx as never);
+		expect(again.notifications.filter((n) => n.message.includes("drain stalled"))).toHaveLength(1);
+	});
+
+	it("rides the hunter's boundary evaluation (no dedicated clock)", () => {
+		const branch = stalledBranch();
+		const { runtime, ctx, pi, notifications } = makeCtx(branch);
+		void pi;
+		// Budget above every region's mass → no dispatch, observers stay idle, the check runs.
+		runtime.config.dispatchBatchTokens = 5000;
+		evaluateObserverTriggers({ on: () => {}, appendEntry: () => {} } as never, runtime, ctx as never);
+		expect(notifications.filter((n) => n.message.includes("drain stalled"))).toHaveLength(1);
+	});
+});
+
+describe("AC 10 signature (b) — the repeated-tip-dispatch toast", () => {
+	/** One unit whose serialized payload clears agent_end's trivial minimum, and whose runs FAIL. */
+	function bigUnitBranch(): TestEntry[] {
+		return [rawMessage("u1", "y".repeat(12_000)), toolResultMessage("t1", "out")];
+	}
+
+	it("toasts after three consecutive non-shrinking tip deltas; progress (a shrinking delta) resets the streak", async () => {
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		const branch = bigUnitBranch();
+		const { runtime, ctx, pi, notifications } = makeCtx(branch);
+
+		// Three agent_end dispatches over the SAME span: the first two fail (a pending marker
+		// each), and the third's DECISION delta is still non-shrinking (the outcome is unknown
+		// at decision time) — the storm shape, toasted once. The third run succeeds and its
+		// marker covers the tail.
+		vi.mocked(spawnWorker)
+			.mockResolvedValueOnce({ code: 1, signal: null, stderr: "boom" })
+			.mockResolvedValueOnce({ code: 1, signal: null, stderr: "boom" })
+			.mockResolvedValue({ code: 0, signal: null, stderr: "" });
+		const readResult = await import("../src/spawn/runs.js");
+		vi.mocked(readResult.readObserverResult)
+			// Only a successful spawn reads a result (failing runs never get that far): the
+			// third run is the success, so the FIRST read returns the tail's observations.
+			.mockReturnValue({ observations: [{ timestamp: "2026-05-02T10:00:01", content: "tail covered" }] });
+
+		for (let i = 0; i < 3; i++) {
+			await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
+			await runtime.whenObserversIdle();
+		}
+
+		const repeats = notifications.filter((n) => n.message.includes("keeps re-dispatching"));
+		expect(repeats).toHaveLength(1);
+		expect(repeats[0].level).toBe("warning");
+		// Two failing runs left their pending markers (the chain paces, it does not silence);
+		// the successful third run committed the recorded marker instead.
+		const pendings = branch.filter((entry) => (entry as { customType?: string }).customType === "om.observations.pending");
+		expect(pendings).toHaveLength(2);
+		// A fourth moment over a fresh tail whose delta SHRANK below the old ~3k tip delta but
+		// still clears the trivial minimum — progress resets the streak (and re-arms the toast).
+		branch.push(rawMessage("u2", "y".repeat(9_000)), toolResultMessage("t2", "out"));
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
+		await runtime.whenObserversIdle();
+		expect(notifications.filter((n) => n.message.includes("keeps re-dispatching"))).toHaveLength(1);
+		expect(runtime.tipDispatchRepeatCount).toBe(1);
+	});
+
+	it("a successful second run shrinks the delta below the floor — the streak never trips", async () => {
+		const branch = bigUnitBranch();
+		const { runtime, ctx, pi, notifications } = makeCtx(branch);
+
+		vi.mocked(spawnWorker)
+			.mockResolvedValueOnce({ code: 1, signal: null, stderr: "boom" })
+			.mockResolvedValue({ code: 0, signal: null, stderr: "" });
+		const readResult = await import("../src/spawn/runs.js");
+		vi.mocked(readResult.readObserverResult)
+			.mockReturnValue({ observations: [{ timestamp: "2026-05-02T10:00:01", content: "tail covered" }] });
+
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never); // fails (count 1)
+		await runtime.whenObserversIdle();
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never); // decision delta non-shrinking (count 2)…
+		await runtime.whenObserversIdle();
+		// …the run SUCCEEDS and its marker covers the tail: no further delta exists, so there
+		// is no third dispatch decision and the toast never fires.
+		expect(notifications.filter((n) => n.message.includes("keeps re-dispatching"))).toHaveLength(0);
+		expect(runtime.tipDispatchRepeatCount).toBeLessThan(3);
+	});
+
+	it("a successful run's marker removes the delta — no further dispatch decision, no toast", async () => {
+		const branch = bigUnitBranch();
+		const { runtime, ctx, pi, notifications } = makeCtx(branch);
+
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
+		const readResult = await import("../src/spawn/runs.js");
+		vi.mocked(readResult.readObserverResult).mockReturnValue({
+			observations: [{ timestamp: "2026-05-02T10:00:01", content: "tail covered" }],
+		});
+
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
+		await runtime.whenObserversIdle();
+		// The marker covers the whole tail: the next moment has no dispatchable delta at all.
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
+		await runtime.whenObserversIdle();
+
+		expect(notifications.filter((n) => n.message.includes("keeps re-dispatching"))).toHaveLength(0);
+		expect(runtime.tipDispatchRepeatCount).toBeLessThan(3);
+	});
+});

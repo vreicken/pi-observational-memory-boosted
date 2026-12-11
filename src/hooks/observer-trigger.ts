@@ -10,6 +10,8 @@ import {
 	latestPendingAttemptInSpan,
 	nextPendingAttempt,
 	nowTimestamp,
+	poolTokens,
+	promotableObservations,
 	rawTokensAfterIndex,
 	scanCoverage,
 	serializeSourceAddressedBranchEntries,
@@ -300,10 +302,76 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 	flushTierRun(tierRun);
 
 	if (startToastLines.length > 0) ui?.notify(startToastLines.join("\n"), "info");
+	checkDrainStall(runtime, ctx);
 	runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null, ctx);
 }
 
-// ── The two-moment tip dispatch (task 0f61db18 AC 5/AC 6) ─────────────────────
+// ── The two-moment tip dispatch (task 0f61db18 AC 5/AC 6) ─────────────────────────────
+
+/** Signature (b) trips at this many consecutive non-shrinking tip deltas (AC 10). */
+export const TIP_REDISPATCH_WARN_COUNT = 3;
+
+/**
+ * Drain-stall visibility (task 0f61db18 AC 10, Fix D). Deterministic signatures, each toasting
+ * ONCE per episode and clearing when its condition clears:
+ *
+ * (a) DRAIN STALL: the observation pool exceeds `consolidateAtPoolTokens` while the
+ *     PROMOTABLE mass stays below it, with the consolidator idle and no observers working —
+ *     the consolidator is arithmetically forbidden to fire (the T4 gate) and nothing else is
+ *     running. The incident's silent 17 minutes (23:10→23:27:39) had exactly this shape with
+ *     zero signal in the session flow.
+ * (b) REPEATED TIP RE-DISPATCH: the tip lanes re-dispatch a NON-SHRINKING open tail
+ *     (TIP_REDISPATCH_WARN_COUNT consecutive times) — the storm's signature: a span being
+ *     re-read without progress instead of draining into observations.
+ */
+export function checkDrainStall(runtime: Runtime, ctx: TriggerCtx): void {
+	if (!ctx.hasUI || !ctx.ui) return;
+	const branch = ctx.sessionManager.getBranch();
+	const pool = poolTokens(foldLedger(branch).activeObservations);
+	const promotable = poolTokens(promotableObservations(branch).observations);
+	const stalled =
+		pool >= runtime.config.consolidateAtPoolTokens && promotable < runtime.config.consolidateAtPoolTokens;
+	const idle = !runtime.consolidatorInFlight && runtime.observersInFlight.size === 0;
+	if (stalled && idle) {
+		if (!runtime.drainStallNotified) {
+			runtime.drainStallNotified = true;
+			ctx.ui.notify(
+				`om: drain stalled — the observation pool (${pool.toLocaleString()} tok) exceeds the consolidation threshold ` +
+					`but only ${promotable.toLocaleString()} tok is promotable (a coverage hole gates the drain); ` +
+					"/om:status lists the gaps, /om:retry-obs can re-observe one",
+				"warning",
+			);
+		}
+	} else {
+		runtime.drainStallNotified = false;
+	}
+}
+
+/**
+ * Signature (b)'s probe: record one tip-lane dispatch's serialized delta. A SHRINKING delta is
+ * progress (the previous run's marker covered the tip) and resets the streak; a non-shrinking
+ * one accumulates and trips the toast at the count, once per episode.
+ */
+function noteTipDispatch(runtime: Runtime, ctx: TriggerCtx, region: DispatchRegion): void {
+	if (runtime.lastTipDispatchTokens !== undefined && region.serializedTokens < runtime.lastTipDispatchTokens) {
+		runtime.tipDispatchRepeatCount = 0;
+		runtime.tipRedispatchNotified = false;
+	}
+	if (runtime.lastTipDispatchTokens !== undefined && region.serializedTokens >= runtime.lastTipDispatchTokens) {
+		runtime.tipDispatchRepeatCount += 1;
+	} else {
+		runtime.tipDispatchRepeatCount = 1;
+	}
+	runtime.lastTipDispatchTokens = region.serializedTokens;
+	if (runtime.tipDispatchRepeatCount >= TIP_REDISPATCH_WARN_COUNT && !runtime.tipRedispatchNotified && ctx.hasUI && ctx.ui) {
+		runtime.tipRedispatchNotified = true;
+		ctx.ui.notify(
+			`om: the open tail keeps re-dispatching (${runtime.tipDispatchRepeatCount} runs at ~${region.serializedTokens.toLocaleString()} tok) — ` +
+				"observer runs are re-reading the same span without progress; /om:status has the details",
+			"warning",
+		);
+	}
+}
 
 /**
  * The open tip's uncovered delta: the LAST dispatchable region when it touches the branch
@@ -348,6 +416,7 @@ export function dispatchTipDeltaOnAgentEnd(pi: ExtensionAPI, runtime: Runtime, c
 	const region = tipDeltaRegion(branch, runtime.inFlightIntervals());
 	if (!region || region.serializedTokens < AGENT_END_TIP_MIN_TOKENS) return;
 
+	noteTipDispatch(runtime, ctx, region);
 	if (ctx.hasUI) {
 		ctx.ui?.notify(`om: observer started on the run's tail (~${region.serializedTokens.toLocaleString()} tok)`, "info");
 	}
@@ -381,6 +450,7 @@ export function dispatchTipDeltaOnTurnEnd(pi: ExtensionAPI, runtime: Runtime, ct
 	if (region.serializedTokens < runtime.config.tipDispatchFloorTokens) return;
 
 	if (runtime.config.tipDispatchFreshnessLane) {
+		noteTipDispatch(runtime, ctx, region);
 		if (ctx.hasUI) {
 			ctx.ui?.notify(`om: observer started on the open tail (freshness lane, ~${region.serializedTokens.toLocaleString()} tok)`, "info");
 		}
@@ -398,6 +468,7 @@ export function dispatchTipDeltaOnTurnEnd(pi: ExtensionAPI, runtime: Runtime, ct
 	const margin = Math.min(scanReserve, percentTerm);
 	if (gauge < compactLimit - margin) return;
 
+	noteTipDispatch(runtime, ctx, region);
 	if (ctx.hasUI) {
 		ctx.ui?.notify(`om: observer started on the open tail (context pressure, ~${region.serializedTokens.toLocaleString()} tok)`, "info");
 	}

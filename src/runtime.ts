@@ -107,6 +107,22 @@ export class Runtime {
 	 */
 	lastCompactionObserverWait: "skipped" | "waited" | undefined;
 
+	// ── Drain-stall visibility (task 0f61db18 AC 10) ──────────────────────────
+	// The deterministic stall signatures, each toasting ONCE per episode and clearing when the
+	// condition clears: (a) the observation pool exceeds the consolidation threshold while the
+	// promotable (drainable) mass stays below it with the consolidator idle — a coverage hole
+	// is gating the drain arithmetically; (b) the tip lanes re-dispatch a NON-SHRINKING open
+	// tail — repeated re-reads of the same span (the storm's signature, incident 01a257d1).
+
+	/** Signature (a): the drain-stall toast has fired for the current episode. */
+	drainStallNotified = false;
+	/** Signature (b): the serialized tip delta of the last tip-lane dispatch (progress probe). */
+	lastTipDispatchTokens: number | undefined;
+	/** Signature (b): consecutive tip-lane dispatches whose delta did NOT shrink. */
+	tipDispatchRepeatCount = 0;
+	/** Signature (b): the repeated-tip-dispatch toast has fired for the current episode. */
+	tipRedispatchNotified = false;
+
 	readonly status = new StatusController();
 
 	// ── Toast coalescer ──────────────────────────────────────────────────────────
@@ -254,6 +270,10 @@ export class Runtime {
 		this.consolidatorController?.abort();
 		this.consolidatorController = undefined;
 		this.consolidatorInFlight = false;
+		this.drainStallNotified = false;
+		this.lastTipDispatchTokens = undefined;
+		this.tipDispatchRepeatCount = 0;
+		this.tipRedispatchNotified = false;
 	}
 
 	/** Track an observer task for the lifetime of its async run. */
