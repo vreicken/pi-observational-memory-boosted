@@ -89,6 +89,24 @@ describe("transcriptMarkdownTransformer — pass-through (AC 1)", () => {
 		expect(isObsMemSummary(`${SUMMARY_OPENING_LINE}\n\nbody`)).toBe(true);
 		expect(isObsMemSummary(SUMMARY_OPENING_LINE)).toBe(true);
 	});
+
+	it("is pinned to the producer: every non-empty renderSummary output opens with the marker", () => {
+		// The gate is only sound if the real emitter always starts with these bytes — a fixture
+		// alone would keep passing after renderSummary gained a prefix. Every section combination
+		// (instructions-only, journey, map, observations, coverage notes, all) is checked.
+		const summaries = [
+			renderSummary(undefined, "## Memory map\n- auth — token refresh", []),
+			renderSummary("## 2026-05-01\nStarted the project.", undefined, []),
+			renderSummary(undefined, undefined, fixtureObservations()),
+			renderSummary(undefined, undefined, [], ["gap-1"]),
+			fixtureSummary(),
+		];
+		for (const summary of summaries) {
+			expect(summary.length).toBeGreaterThan(0);
+			expect(summary.startsWith(`${SUMMARY_OPENING_LINE}\n`)).toBe(true);
+			expect(isObsMemSummary(summary)).toBe(true);
+		}
+	});
 });
 
 describe("transcriptMarkdownTransformer — restyle (AC 2)", () => {
@@ -208,6 +226,19 @@ describe("entry renderers (AC 3)", () => {
 			}).text,
 		).toContain("[warning]observer failed");
 		expect(theme.colors).toContain("accent"); // the om label is theme-styled
+	});
+
+	it("expanded recorded entry without coversFromId falls back to the coversUpToId span (legacy shape)", () => {
+		const theme = makeTheme();
+		const render = renderWith(theme);
+		const text = render(
+			"om.observations.recorded",
+			{ observations: fixtureObservations(), coversUpToId: "2026-05-02T10:00:02.5Z" },
+			true,
+		).text;
+		// Legacy entries carry no positional start: the span is the single coversUpToId anchor.
+		expect(text).toContain("span 2026-05-02T10:00:02Z");
+		expect(text).not.toContain("→");
 	});
 
 	it("expanded view adds detail lines (recorded/dropped/pending)", () => {

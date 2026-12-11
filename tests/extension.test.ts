@@ -6,6 +6,7 @@ import type { CompactOptions, ExtensionAPI, ExtensionCommandContext } from "@ear
 
 import observationalMemory from "../src/index.js";
 import { OM_ENABLED } from "../src/ledger/index.js";
+import { TRANSCRIPT_RENDERERS, transcriptMarkdownTransformer } from "../src/ui/transcript-style.js";
 import { unknownCustomEntry, type TestEntry } from "./fixtures/session.js";
 
 type Notification = { message: string; level?: "info" | "warning" | "error" };
@@ -170,6 +171,17 @@ describe("observationalMemory wiring", () => {
 				"om.observations.recorded",
 			].sort(),
 		);
+	});
+
+	it("wires the registrations to the transcript-styling module itself", () => {
+		// Presence + option shape alone would let a wrong/stub function register. Pin identity so
+		// the display code actually under test is the code the extension registers.
+		const harness = makeHarness(cwd);
+		expect(harness.markdownTransformers[0].transformer).toBe(transcriptMarkdownTransformer);
+		const registered = new Map(harness.entryRenderers.map((r) => [r.customType, r.renderer]));
+		for (const [customType, renderer] of Object.entries(TRANSCRIPT_RENDERERS)) {
+			expect(registered.get(customType)).toBe(renderer);
+		}
 	});
 
 	it("no gate entry: defaults to enabledByDefault (on) and /om off persists the override", async () => {
