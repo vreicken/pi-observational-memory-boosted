@@ -594,7 +594,7 @@ describe("registerStatusCommand — engagement floor display", () => {
 		// below the 20k absolute.
 		expect(report).toContain("verbatim tail: 12,800 tok / imminence margin: 10,000 tok (resolved)");
 	});
-	it("shows the unit-based dispatch state once engaged (floor 0 — the legacy token countdown is dead)", async () => {
+	it("shows the positional dispatch state once engaged (floor 0 — the legacy token countdown is dead)", async () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
 		runtime.enabled = true;
@@ -614,7 +614,7 @@ describe("registerStatusCommand — engagement floor display", () => {
 		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
 
 		const report = notifications[0].message;
-		expect(report).toContain("next observer: unit-based dispatch — 1 dispatchable unit pending (fires at the next settled turn)");
+		expect(report).toContain("next observer: positional dispatch — 1 uncovered region pending (fires at the next settled turn)");
 	});
 
 	it("reports in-flight batch composition: unit range per batch, runs still counted individually (task 59dcd1f8 AC 13)", async () => {
@@ -631,11 +631,15 @@ describe("registerStatusCommand — engagement floor display", () => {
 			rawMessage("u3", "x".repeat(40000)),
 			toolResultMessage("t3", "ok"),
 		];
-		// One in-flight BATCH run over units 1–3 (two more single-unit runs would each carry
-		// one unitId and render no composition line).
+		// One in-flight BATCH run over regions 1–3 (two more single-region runs would each carry
+		// one interval and render no composition line).
 		runtime.observersInFlight.set("obs-1", {
 			controller: new AbortController(),
-			unitIds: ["t1", "t2", "t3"],
+			intervals: [
+				{ fromId: "u1", toId: "t1" },
+				{ fromId: "u2", toId: "t2" },
+				{ fromId: "u3", toId: "t3" },
+			],
 			tier: "primary",
 		});
 		const { ctx, notifications } = makeCtx({
@@ -646,9 +650,9 @@ describe("registerStatusCommand — engagement floor display", () => {
 		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
 
 		const report = notifications[0].message;
-		// The in-flight count still counts RUNS, and the composition line names the unit range.
+		// The in-flight count still counts RUNS, and the composition line names the region count.
 		expect(report).toContain("observers in flight: 1 / 4");
-		expect(report).toContain("batch in flight: units 0-2 as one batch");
+		expect(report).toContain("batch in flight: 3 regions as one batch");
 	});
 
 	it("falls back to the most recent batch's composition when nothing batched is in flight", async () => {
@@ -656,7 +660,7 @@ describe("registerStatusCommand — engagement floor display", () => {
 		const runtime = new Runtime();
 		runtime.enabled = true;
 		runtime.configLoaded = true;
-		runtime.lastObserverBatch = "units 0-2 as one batch";
+		runtime.lastObserverBatch = "3 regions as one batch";
 		registerStatusCommand(pi, runtime);
 		const branch: TestEntry[] = [rawMessage("u1", "x".repeat(40000)), toolResultMessage("t1", "ok")];
 		const { ctx, notifications } = makeCtx({
@@ -666,7 +670,7 @@ describe("registerStatusCommand — engagement floor display", () => {
 
 		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
 
-		expect(notifications[0].message).toContain("last batch: units 0-2 as one batch");
+		expect(notifications[0].message).toContain("last batch: 3 regions as one batch");
 	});
 });
 

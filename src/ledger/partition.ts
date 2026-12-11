@@ -43,7 +43,6 @@ import {
 	PRIMARY_ATTEMPT_CAP,
 	FALLBACK_ATTEMPT_CAP,
 	isObservationsPendingEntry,
-	isObservationsRecordedEntry,
 	type Entry,
 	type ObservationsPendingEntryData,
 } from "./types.js";
@@ -128,6 +127,39 @@ export function unitContainingIndex(units: readonly CanonicalUnit[], index: numb
 	return units.find((unit) => unit.startIndex <= index && index <= unit.endIndex);
 }
 
+/**
+ * The latest pending marker (branch order) whose `coversUpToId` sits inside the source-id
+ * span `[fromId, toId]` — the chain a dispatch of that region INHERITS (task 0f61db18 AC 8:
+ * pending chains are position-keyed, and a region that grew over a previous failure inherits
+ * its counters instead of resetting them; the old exact-end-id match re-keyed at every tip
+ * move and reset the caps — the anti-storm mechanism fixes exactly that). Both ids resolve
+ * against the branch's source-entry ordinals; an unresolvable boundary reads as unbounded on
+ * that side (a grown tip's id not yet on the caller's snapshot still finds interior chains).
+ */
+export function latestPendingAttemptInSpan(
+	branch: Entry[],
+	fromId: string,
+	toId: string,
+): ObservationsPendingEntryData | undefined {
+	const ordinals = new Map<string, number>();
+	let ord = 0;
+	for (const entry of branch) {
+		if (!isSourceEntry(entry)) continue;
+		ordinals.set(entry.id, ord++);
+	}
+	const fromOrd = ordinals.get(fromId) ?? -1;
+	const toOrd = ordinals.get(toId) ?? Number.MAX_SAFE_INTEGER;
+	if (fromOrd > toOrd) return undefined;
+	let latest: ObservationsPendingEntryData | undefined;
+	for (const entry of branch) {
+		if (!isObservationsPendingEntry(entry)) continue;
+		const pendingOrd = ordinals.get(entry.data.coversUpToId);
+		if (pendingOrd === undefined || pendingOrd < fromOrd || pendingOrd > toOrd) continue;
+		latest = entry.data;
+	}
+	return latest;
+}
+
 /** Raw-token estimate of one unit (dispatch-layer only — never a combinator input). */
 export function unitTokens(unit: CanonicalUnit): number {
 	let total = 0;
@@ -150,10 +182,12 @@ export function latestPendingAttemptFor(
 }
 
 /**
- * Tier bookkeeping decision for one canonical unit, from its latest pending marker's
- * counters. Exhausting primary (2 attempts) moves the chain to the fallback tier (the
- * session model, 3 attempts); exhausting both is the terminal condition — the hunter never
- * selects the unit and exhaustion is honest accounting (rescue is manual only, /om:retry-obs).
+ * Tier bookkeeping decision for a dispatch region, from the chain of pending markers it
+ * inherits (AC 8 — the region inherits overlapping pending chains' counters). Exhausting
+ * primary (2 attempts) moves the chain to the fallback tier (the session model, 3 attempts);
+ * exhausting both is the terminal condition — the hunter never selects the region and the
+ * chain's region becomes a durable gap record (the coverage scan derives it; rescue is
+ * manual only, /om:retry-obs).
  */
 export function dispatchTierFor(pending: ObservationsPendingEntryData | undefined): "primary" | "fallback" | "terminal" {
 	if (!pending || pending.primaryAttempts < PRIMARY_ATTEMPT_CAP) return "primary";
@@ -161,68 +195,11 @@ export function dispatchTierFor(pending: ObservationsPendingEntryData | undefine
 	return "terminal";
 }
 
-/**
- * The one flag scan over the canonical partition — the fold that replaces the cursor.
- * Per unit, derived purely from the branch (+ the caller's in-flight overlay):
- *
- *  - observed: any recorded marker exists at the unit's canonical end id.
- *  - pending / tier: the unit's latest attempt state (counters per unit id; empty passes
- *    consume the same slot as failures).
- *  - exhausted: attempt caps hit with no recorded marker — terminal, never re-dispatched.
- *  - inFlight: the caller's overlay (an observer spawn is working this unit right now).
- *  - blocking (compaction-cut sense): content whose raw form must not be dropped while
- *    unaccounted — not observed AND (not exhausted OR in-flight). Exhausted units before a
- *    compaction cut render durable gap notices instead of blocking it.
- *
- * Serves exactly four consumers (mirroring the old coveredPrefix's four): hunter selection,
- * compaction cut, promotion gating, gap-notice/fee-note rendering.
+/*
+ * The unit-end `observed` flag scan (scanUnitFlags) is RETIRED (task 0f61db18): it was exact
+ * in the whole-unit-dispatch era and incoherent once tip lanes create interior markers — the
+ * dual-determinism artifact the owner ruled out (2026-12-11). Every coverage consumer routes
+ * through `scanCoverage` (coverage-scan.ts) instead; the partition stays a pure, kind-derived
+ * FRAMING helper (payload chunk boundaries, batch grouping, eviction spans, timestamp
+ * anchoring) plus the attempt-pacing helpers below.
  */
-export type UnitFlag = {
-	unit: CanonicalUnit;
-	observed: boolean;
-	exhausted: boolean;
-	inFlight: boolean;
-	pending: ObservationsPendingEntryData | undefined;
-	tier: "primary" | "fallback" | "terminal";
-	blocking: boolean;
-};
-
-export function scanUnitFlags(branch: Entry[], inFlightUnitIds?: ReadonlySet<string>): UnitFlag[] {
-	const recordedEnds = new Set<string>();
-	for (const entry of branch) {
-		if (!isObservationsRecordedEntry(entry)) continue;
-		recordedEnds.add(entry.data.coversUpToId);
-	}
-	const pendingByEnd = new Map<string, ObservationsPendingEntryData>();
-	for (const entry of branch) {
-		if (!isObservationsPendingEntry(entry)) continue;
-		// Branch order walk: the latest marker per end id wins (append-only supersession).
-		pendingByEnd.set(entry.data.coversUpToId, entry.data);
-	}
-
-	return partitionBranch(branch).map((unit) => {
-		const pending = pendingByEnd.get(unit.endId);
-		const tier = dispatchTierFor(pending);
-		const observed = recordedEnds.has(unit.endId);
-		const exhausted = !observed && tier === "terminal";
-		const inFlight = inFlightUnitIds?.has(unit.endId) ?? false;
-		const blocking = !observed && (!exhausted || inFlight);
-		return { unit, observed, exhausted, inFlight, pending, tier, blocking };
-	});
-}
-
-/**
- * Ids of the units currently being observed in-flight (the scan's overlay input). One in-flight
- * run may cover SEVERAL units (a dispatch batch, task 59dcd1f8): every run's `unitIds` list is
- * flattened, so the overlay covers the batch's whole unit range and the compaction cut scan
- * never cuts into a batch that is still working.
- */
-export function inFlightUnitIdsOf(
-	observersInFlight: Iterable<{ unitIds: readonly string[] }>,
-): Set<string> {
-	const ids = new Set<string>();
-	for (const { unitIds } of observersInFlight) {
-		for (const unitId of unitIds) ids.add(unitId);
-	}
-	return ids;
-}

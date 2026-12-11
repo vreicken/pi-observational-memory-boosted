@@ -26,7 +26,7 @@
 
 import { estimateEntryTokens } from "../tokens.js";
 import { isObservationsRecordedEntry, type Entry } from "./types.js";
-import { scanUnitFlags } from "./partition.js";
+import { scanCoverage } from "./coverage-scan.js";
 import {
 	entryIndexById,
 	findLastCompactionIndex,
@@ -185,54 +185,55 @@ export type EvictionFlushInputs = {
 	 */
 	imminenceMargin: number;
 	/**
-	 * Branch index of the OLDEST blocking unit's first source entry — `blockingUnitStartIndex`,
-	 * read from the SAME `scanUnitFlags` walk (+ in-flight overlay) the compaction snap's legal
-	 * region is bounded by — fed by the flush. `undefined` = nothing blocks → the
-	 * blocker-position guard is inert (the tail-depth check's own no-blocker proof holds on its
-	 * own). Optional so direct callers without a unit scan stay on the pre-blocker behavior.
-	 * Never derived from `imminenceMargin` — under the percent-cap formula the margin is
-	 * smaller than the scan reserve, and reusing it here would reopen the defect band.
+	 * Branch index of the OLDEST blocking region's first source entry — `blockingRegionStartIndex`,
+	 * read from the coverage scan's holes (+ the in-flight overlay they inherently include) the
+	 * compaction snap's legal region is bounded by — fed by the flush. `undefined` = nothing
+	 * blocks → the blocker-position guard is inert (the tail-depth check's own no-blocker proof
+	 * holds on its own). Optional so direct callers without a scan stay on the pre-blocker
+	 * behavior. Never derived from `imminenceMargin` — under the percent-cap formula the margin
+	 * is smaller than the scan reserve, and reusing it here would reopen the defect band.
 	 */
 	blockerStartIndex?: number;
 };
 
 /**
  * The branch-measured scan reserve (owner ruling 2026-11-18 — the margin IS the
- * reservation, the eviction.ts legacy comment's "derive from the flag scan" intent):
- * the raw tokens from the OLDEST BLOCKING unit's start to the branch tip. "Blocking" is the
- * compaction-cut sense (scanUnitFlags' `blocking` flag: unobserved-under-cap or in-flight) —
- * geometrically identical to snapCutoff's legal-region bound, so this is exactly the mass
- * the next compaction folds around helplessly, and the urgency question (headroom vs. that
- * mass) reads directly off it. In-flight blockers are INCLUDED (their overlay feeds the
- * scan) — an in-flight blocker's unit may commit during a compaction observer-wait and pull
- * the cutoff deeper, so counting it is the conservative direction for eviction.
+ * reservation; re-based onto the positional coverage scan, task 0f61db18):
+ * the raw tokens from the OLDEST BLOCKING region's start to the branch tip. "Blocking" is
+ * the compaction-cut sense: an uncovered region under the markers ∪ terminal-gaps tiling —
+ * geometrically identical to snapCutoff's legal-region bound (the watermark), so this is
+ * exactly the mass the next compaction folds around helplessly, and the urgency question
+ * (headroom vs. that mass) reads directly off it. In-flight blockers are INCLUDED
+ * inherently: an in-flight region has committed nothing, so it is an uncovered hole of the
+ * scan — counting it is the conservative direction for eviction (its commit may pull the
+ * cutoff deeper). Terminal gaps do NOT block (they are coverage for the watermark — honest
+ * accounting).
  *
  * Returns `undefined` when NOTHING blocks: there is no un-compactible backlog mass, and the
  * reservation becomes the region the next snap will keep — the caller substitutes a tail
  * measurement (`reserveTailMeasurement` in compaction-hook.ts, the same snap arithmetic).
  */
-export function scanReserveTokens(branch: Entry[], inFlightUnitIds?: ReadonlySet<string>): number | undefined {
-	for (const flag of scanUnitFlags(branch, inFlightUnitIds)) {
-		if (flag.blocking) return rawTokensAfterIndex(branch, flag.unit.startIndex - 1);
-	}
-	return undefined;
+export function scanReserveTokens(branch: Entry[]): number | undefined {
+	const scan = scanCoverage(branch);
+	const firstHole = scan.holes[0];
+	if (!firstHole) return undefined;
+	return rawTokensAfterIndex(branch, scan.sourceIndexes[firstHole.fromOrd] - 1);
 }
 
 /**
- * Branch index of the OLDEST BLOCKING unit's first source entry — the exact position where
- * `snapCutoff`'s legal cut region ends (its `boundOrdinal`): the snap never cuts at-or-past
- * this unit's start. Reads the SAME `scanUnitFlags` walk (+ the caller's in-flight overlay)
- * `scanReserveTokens` does — a sibling helper so the two cannot drift; running both scans per
- * flush is fine (pure, deterministic, O(n)). `scanReserveTokens`'s own signature is untouched.
+ * Branch index of the OLDEST BLOCKING region's first source entry — the exact position where
+ * `snapCutoff`'s legal cut region ends (its watermark): the snap never cuts at-or-past this
+ * region's start. Reads the SAME coverage scan `scanReserveTokens` does — a sibling helper so
+ * the two cannot drift; running both scans per flush is fine (pure, deterministic, O(n)).
  *
- * Returns `undefined` when NOTHING blocks: there is no unit the snap must keep verbatim, and
- * the eviction guard that consumes this position is inert.
+ * Returns `undefined` when NOTHING blocks: there is no region the snap must keep verbatim,
+ * and the eviction guard that consumes this position is inert.
  */
-export function blockingUnitStartIndex(branch: Entry[], inFlightUnitIds?: ReadonlySet<string>): number | undefined {
-	for (const flag of scanUnitFlags(branch, inFlightUnitIds)) {
-		if (flag.blocking) return flag.unit.startIndex;
-	}
-	return undefined;
+export function blockingRegionStartIndex(branch: Entry[]): number | undefined {
+	const scan = scanCoverage(branch);
+	const firstHole = scan.holes[0];
+	if (!firstHole) return undefined;
+	return scan.sourceIndexes[firstHole.fromOrd];
 }
 
 /**

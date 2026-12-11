@@ -34,32 +34,36 @@ function gaugeFor(runtime: Runtime, branch: TestEntry[], windowSource?: { model?
 }
 
 /**
- * The "next observer" gauge is a LEGACY display placeholder (task 6090069b AC 5): the old
- * "N tokens until the next observer" clock premise is dead under the unit-based trigger —
- * dispatch fires at the next settled turn with unobserved units, no token countdown exists.
- * The gauge keeps rendering for layout stability: its value counts raw tokens past the LAST
- * OBSERVED canonical unit end (the unobserved tail's size), and the max stays `chunkTokens`
- * as a cosmetic constant. Partition and dispatch never read it.
+ * The "next observer" gauge is a display placeholder (positional re-base, task 0f61db18 AC 2):
+ * its value counts raw tokens past the COVERAGE WATERMARK — the uncovered material the
+ * observer clock still owes observations on — and the max stays `chunkTokens` as a cosmetic
+ * constant. Partition and dispatch never read it. An uncovered PREFIX breaks contiguity from
+ * the root, so the watermark reads −1 and the whole raw tail counts (honest: all of it is
+ * owed).
  */
-describe("refreshFooterGauges — next-observer gauge (legacy unobserved-tail display, AC 5)", () => {
-	it("counts the unobserved tail after the last observed unit end, max stays chunkTokens", () => {
+describe("refreshFooterGauges — next-observer gauge (positional: raw tokens past the watermark)", () => {
+	it("counts the raw tail past the watermark, max stays chunkTokens", () => {
 		const branch: TestEntry[] = [
 			rawMessage("raw-1", body),
-			rawMessage("raw-2", body),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+				rawMessage("raw-2", body),
 			rawMessage("raw-3", body),
 			rawMessage("raw-4", body),
-			observationsRecordedEntry("om-4", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-4" }),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "raw-2" }),
+			observationsRecordedEntry("om-3", { observations: [observation("2026-05-02T10:00:03")], coversUpToId: "raw-3" }),
+			observationsRecordedEntry("om-4", { observations: [observation("2026-05-02T10:00:04")], coversUpToId: "raw-4" }),
 			rawMessage("raw-5", body),
 			rawMessage("raw-6", body),
 		];
-		// Units raw-5 and raw-6 are unobserved; the last observed unit ends at raw-4.
-		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensAfterIndex(branch, 3));
+		// Coverage runs root..raw-4 (units raw-1..raw-4), so the watermark ends at raw-4 and
+		// the gauge counts raw-5 + raw-6 only.
+		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensAfterIndex(branch, 7));
 		expect(gaugeFor(enabledRuntime(), branch)).toBe(20); // raw-5 + raw-6
 	});
 
-	it("a pending (unobserved) unit does not anchor the gauge — only an observed unit end does", () => {
-		// The old T3 AC6 hole-honesty premise is gone with the cursor: the gauge is cosmetic,
-		// so the pin here is simply that a failed attempt marker never anchors the countdown.
+	it("a pending (unobserved) unit does not anchor the gauge — only covered material does", () => {
+		// A failed attempt marker is not coverage; the gauge counts everything past the
+		// watermark, and the pending's interior only counts if coverage is contiguous to it.
 		const branch: TestEntry[] = [
 			rawMessage("raw-1", body),
 			rawMessage("raw-2", body),
@@ -76,16 +80,18 @@ describe("refreshFooterGauges — next-observer gauge (legacy unobserved-tail di
 			}),
 			rawMessage("raw-7", body),
 		];
-		// Last observed unit end: raw-5 (the pending marker is not an observation).
-		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensAfterIndex(branch, 4));
-		expect(gaugeFor(enabledRuntime(), branch)).toBe(20); // raw-6 + raw-7
+		// The unobserved prefix (raw-1..raw-4) breaks contiguity → watermark −1 → the whole
+		// raw tail counts (all of it is owed).
+		expect(gaugeFor(enabledRuntime(), branch)).toBe(rawTokensAfterIndex(branch, -1));
+		expect(gaugeFor(enabledRuntime(), branch)).toBe(70); // raw-1..raw-7
 	});
 
 	it("reads zero once every unit is observed", () => {
 		const branch: TestEntry[] = [
 			rawMessage("raw-1", body),
 			rawMessage("raw-2", body),
-			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-2" }),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "raw-1" }),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "raw-2" }),
 		];
 		expect(gaugeFor(enabledRuntime(), branch)).toBe(0);
 	});

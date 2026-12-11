@@ -420,9 +420,9 @@ describe("boundary helpers", () => {
 		// Tail larger than the target: a just-committed boundary could still improve it.
 		expect(canSkipObserverWait(branch, "raw-2", 30, 20, [])).toBe(false);
 		// An in-flight observer whose unit ends before the cutoff can still fold into the block.
-		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ unitIds: ["raw-1"] }])).toBe(false);
+		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ intervals: [{ fromId: "raw-1", toId: "raw-1" }] }])).toBe(false);
 		// A stable snap plus observers working the tail region is the one provable skip.
-		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ unitIds: ["raw-2"] }])).toBe(true);
+		expect(canSkipObserverWait(branch, "raw-2", 5, 20_000, [{ intervals: [{ fromId: "raw-2", toId: "raw-2" }] }])).toBe(true);
 	});
 });
 

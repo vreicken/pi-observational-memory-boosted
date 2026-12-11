@@ -115,21 +115,29 @@ describe("Runtime.ensureConfig — the master cwd workerExtensions resolution de
 
 describe("Runtime.abortAllWorkers — session shutdown aborts every observer registration", () => {
 	it("aborts each in-flight run's controller and clears the map, whatever its unit list", () => {
-		// A dispatch batch registers ONE entry whose `unitIds` covers several units (task
-		// 59dcd1f8 AC 9). abortAllWorkers reads only the controller, so the reshaped value must
+		// A dispatch batch registers ONE entry whose `intervals` cover several regions (task
+		// 0f61db18 AC 4). abortAllWorkers reads only the controller, so the reshaped value must
 		// not lose an abort — every registered run is cancelled, batch or solo.
 		const runtime = new Runtime();
 		const solo = new AbortController();
 		const batch = new AbortController();
-		runtime.observersInFlight.set("obs-solo", { controller: solo, unitIds: ["t1"], tier: "primary" });
-		runtime.observersInFlight.set("obs-batch", { controller: batch, unitIds: ["t2", "t3", "t4"], tier: "fallback" });
+		runtime.observersInFlight.set("obs-solo", { controller: solo, intervals: [{ fromId: "u1", toId: "t1" }], tier: "primary" });
+		runtime.observersInFlight.set("obs-batch", {
+			controller: batch,
+			intervals: [
+				{ fromId: "u2", toId: "t2" },
+				{ fromId: "u3", toId: "t3" },
+				{ fromId: "u4", toId: "t4" },
+			],
+			tier: "fallback",
+		});
 
 		runtime.abortAllWorkers();
 
 		expect(solo.signal.aborted).toBe(true);
 		expect(batch.signal.aborted).toBe(true);
 		expect(runtime.observersInFlight.size).toBe(0);
-		expect(runtime.inFlightObserverUnitIds().size).toBe(0);
+		expect(runtime.inFlightIntervals()).toEqual([]);
 	});
 	it("also aborts and clears the consolidator run", () => {
 		const runtime = new Runtime();

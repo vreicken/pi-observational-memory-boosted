@@ -10,7 +10,7 @@ import {
 	nextPendingAttempt,
 	partitionBranch,
 	promotableObservations,
-	scanUnitFlags,
+	scanCoverage,
 	isObservationsCliffData,
 	isObservationsCliffEntry,
 	isObservationsPendingData,
@@ -306,8 +306,8 @@ describe("promotableObservations — re-based onto the unit scan (AC 7)", () => 
 	});
 });
 
-describe("scanUnitFlags — partition/scan integration shapes (AC 9 b/d support)", () => {
-	it("the scan folds recorded markers, pendings and the in-flight overlay onto canonical units", () => {
+describe("scanCoverage — partition/scan integration shapes (the flag fold is retired, AC 2)", () => {
+	it("the scan folds recorded markers, pendings and the in-flight overlay into coverage regions", () => {
 		const branch = [
 			...unit("a"),
 			...unit("b"),
@@ -315,13 +315,12 @@ describe("scanUnitFlags — partition/scan integration shapes (AC 9 b/d support)
 			observationsRecordedEntry("om-a", { observations: obs("01"), coversUpToId: "a" }),
 			observationsPendingEntry("p-b", { coversUpToId: "b", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
 		];
-		const flags = scanUnitFlags(branch);
-		expect(flags.map((f) => f.unit.endId)).toEqual(["a", "b", "c"]);
-		expect(flags[0].observed).toBe(true);
-		expect(flags[1].observed).toBe(false);
-		expect(flags[1].tier).toBe("primary");
-		expect(flags[2].tier).toBe("primary"); // fresh, no marker
-		expect(flags[2].blocking).toBe(true);
+		const scan = scanCoverage(branch);
+		// Unit a covered ([0,1]); units b/c uncovered — one tail hole, non-terminal pending.
+		expect(scan.markerIntervals).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+		expect(scan.watermark).toBe(1);
+		expect(scan.gaps).toEqual([]);
+		expect(scan.holes).toEqual([{ fromOrd: 2, toOrd: 5 }]);
 	});
 
 	it("the partition is re-derivable from any branch snapshot (identical unit chain)", () => {

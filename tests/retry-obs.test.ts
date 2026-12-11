@@ -23,7 +23,7 @@ import { spawnWorker, buildWorkerArgv, buildWorkerEnv } from "../src/spawn/launc
 import { readObserverResult, readWorkerCost } from "../src/spawn/runs.js";
 import { evaluateRetryObs, registerRetryObsCommand } from "../src/commands/retry-obs.js";
 import { DEFAULTS } from "../src/config.js";
-import { latestPendingAttemptFor, promotableObservations, scanUnitFlags } from "../src/ledger/index.js";
+import { latestPendingAttemptFor, promotableObservations, scanCoverage } from "../src/ledger/index.js";
 import { Runtime } from "../src/runtime.js";
 import type { TestEntry } from "./fixtures/session.js";
 import {
@@ -92,12 +92,12 @@ function multiAttemptBranch(): TestEntry[] {
 	];
 }
 
-/** One unit whose EARLIER marker is "failed" and whose LATEST marker is "empty". */
+/** One unit whose EARLIER marker is "failed" and whose LATEST marker is "empty" (both terminal). */
 function failedThenEmptyBranch(): TestEntry[] {
 	return [
 		...unitEntries(1),
-		observationsPendingEntry("p1a", { coversUpToId: "t-1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 1 }),
-		observationsPendingEntry("p1b", { coversUpToId: "t-1", outcome: "empty", primaryAttempts: 2, fallbackAttempts: 2 }),
+		observationsPendingEntry("p1a", { coversUpToId: "t-1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
+		observationsPendingEntry("p1b", { coversUpToId: "t-1", outcome: "empty", primaryAttempts: 2, fallbackAttempts: 3 }),
 		...unitEntries(2),
 	];
 }
@@ -106,8 +106,8 @@ function failedThenEmptyBranch(): TestEntry[] {
 function emptyThenFailedBranch(): TestEntry[] {
 	return [
 		...unitEntries(1),
-		observationsPendingEntry("p1a", { coversUpToId: "t-1", outcome: "empty", primaryAttempts: 2, fallbackAttempts: 1 }),
-		observationsPendingEntry("p1b", { coversUpToId: "t-1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 2 }),
+		observationsPendingEntry("p1a", { coversUpToId: "t-1", outcome: "empty", primaryAttempts: 2, fallbackAttempts: 3 }),
+		observationsPendingEntry("p1b", { coversUpToId: "t-1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
 		...unitEntries(2),
 	];
 }
@@ -282,7 +282,7 @@ describe("/om:retry-obs — latest-attempt selection, repeated markers, stale id
 		expect(stdinOf(0)).not.toContain("[Source entry id: t-2]");
 	});
 
-	it("the LATEST marker decides eligibility, in both directions", async () => {
+	it("the LATEST terminal chain's outcome decides eligibility, in both directions (AC 8: retry targets the gap records)", async () => {
 		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
 		vi.mocked(readObserverResult).mockReturnValue({ observations: [] });
 
@@ -333,8 +333,8 @@ describe("/om:retry-obs — latest-attempt selection, repeated markers, stale id
 		await env.runtime.whenObserversIdle();
 
 		const branch = (env.ctx as { sessionManager: { getBranch: () => TestEntry[] } }).sessionManager.getBranch();
-		const flags = scanUnitFlags(branch);
-		expect(flags[0].observed).toBe(true);
+		const scan = scanCoverage(branch);
+		expect(scan.markerIntervals).toEqual([{ fromOrd: 0, toOrd: 1 }]); // the retry's marker covered the head unit
 	});
 });
 
@@ -485,16 +485,16 @@ describe("/om:retry-obs — success resolves the unit by canonical cover", () =>
 		expect(env.appended).toEqual([
 			{
 				customType: "om.observations.recorded",
-				data: { observations: [{ timestamp: expect.any(String), content: "retried era note", tokenCount: expect.any(Number) }], coversUpToId: "t-7" },
+				data: { observations: [{ timestamp: expect.any(String), content: "retried era note", tokenCount: expect.any(Number) }], coversUpToId: "t-7", coversFromId: "u-7" },
 			},
 		]);
 	});
 });
 
-describe("/om:retry-obs — payload determinism with the lookahead borrow (task e7301ed3 AC 7)", () => {
+describe("/om:retry-obs — payload determinism (regions never borrow, AC 4)", () => {
 	// Unit 1 ends on an uninterpreted tool result; unit 2 holds the assessing assistant.
-	// The retry payload borrows that assessment — and two invocations against the same
-	// branch snapshot must render it byte-identically.
+	// A region's payload contains EXACTLY its entries — no lookahead borrow block — and two
+	// invocations against the same branch snapshot must render it byte-identically.
 	function borrowRetryBranch(): TestEntry[] {
 		return [
 			rawMessage("u-1", "y".repeat(400)),
@@ -538,7 +538,8 @@ describe("/om:retry-obs — payload determinism with the lookahead borrow (task 
 			return match[1];
 		};
 		const first = chunkOf(0);
-		expect(first).toContain("[Borrowed from next unit — assistant assessment @ ");
+		expect(first).not.toContain("Borrowed from next unit"); // AC 4: exactly the region's entries
+		expect(first).toContain("[Source entry id: t-1]");
 		expect(chunkOf(1)).toBe(first);
 	});
 });
@@ -549,10 +550,9 @@ describe("/om:retry-obs — the catch-22 regression (AC7, unit-scanned)", () => 
 		// longer gate promotion (AC 7) — the stranded markers are ALREADY promotable (the
 		// exhausted unit renders a gap notice instead); the retry just flips the scan.
 		const before = headHoleBranch();
-		const beforeFlags = scanUnitFlags(before);
-		expect(beforeFlags[0].exhausted).toBe(true);
-		expect(beforeFlags[1].observed).toBe(true);
-		expect(beforeFlags[2].observed).toBe(true);
+		const beforeScan = scanCoverage(before);
+		expect(beforeScan.gaps).toHaveLength(1); // the exhausted head unit is the durable gap record
+		expect(beforeScan.markerIntervals).toHaveLength(2); // units 2/3 recorded
 		expect(promotableObservations(before).observations.map((o) => o.timestamp)).toEqual([
 			"2026-05-02T10:00:02",
 			"2026-05-02T10:00:03",
@@ -573,8 +573,9 @@ describe("/om:retry-obs — the catch-22 regression (AC7, unit-scanned)", () => 
 
 		// The scan now reads unit 1 observed, and the stranded markers promote — no gate.
 		const branch = (env.ctx as { sessionManager: { getBranch: () => TestEntry[] } }).sessionManager.getBranch();
-		const flags = scanUnitFlags(branch);
-		expect(flags[0].observed).toBe(true);
+		const scan = scanCoverage(branch);
+		expect(scan.gaps).toEqual([]); // the retry's marker resolved the gap positionally
+		expect(scan.watermark).toBe(5); // coverage now runs to unit 3's end
 		expect(promotableObservations(branch).observations.map((o) => o.timestamp)).toEqual([
 			expect.any(String), // the retry's own observation — its marker ends at the branch head, so coverage order drains it first
 			"2026-05-02T10:00:02",

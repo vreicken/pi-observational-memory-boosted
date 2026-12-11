@@ -3,14 +3,13 @@ import {
 	confirmedEvictionSpans,
 	evictionRecordStats,
 	foldLedger,
-	inFlightUnitIdsOf,
 	omissionTargetIds,
 	poolTokens,
 	promotableObservations,
 	rawTokensAfterIndex,
 	resolveImminenceMargin,
+	scanCoverage,
 	scanReserveTokens,
-	scanUnitFlags,
 	sumSessionCost,
 	unresolvedCliffs,
 	type Entry,
@@ -40,9 +39,9 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			const window = sessionContextWindow(ctx);
 			const { compactLimit, observeFloor, tail: resolvedTail } = resolveLimits(runtime.config, { contextWindow: window });
 			// The imminence margin, resolved the SAME way the eviction flush resolves it (the scan
-			// reserve moves as the blocking backlog moves — that is the honest display).
-			const inFlightUnitIds = inFlightUnitIdsOf(runtime.observersInFlight.values());
-			const scanReserve = scanReserveTokens(branch, inFlightUnitIds) ?? reserveTailMeasurement(branch, resolvedTail);
+			// reserve moves as the blocking backlog moves — that is the honest display; the
+			// coverage scan's holes include in-flight regions inherently — they committed nothing).
+			const scanReserve = scanReserveTokens(branch) ?? reserveTailMeasurement(branch, resolvedTail);
 			const imminenceMargin = resolveImminenceMargin(scanReserve, runtime.config.imminenceMarginPercent, window);
 			// Engagement floor: window-aware limit resolution against the CURRENT session model (the
 			// same chain the trigger, gauges and hook use). While the branch's total raw tokens sit
@@ -78,29 +77,18 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 			// region flips this line automatically when its recorded marker supersedes the cliff).
 			// Grandfathered cursor-era sessions only — new sessions never declare cliffs.
 			const cliffs = unresolvedCliffs(branch);
-			// Unit-based dispatch state (task 6090069b): the hunter fires at the next boundary with
-			// settled unobserved units — no token countdown exists, so the clock line is a state
-			// summary, not a "N / chunkTokens tok" prediction.
-			const flags = scanUnitFlags(branch, inFlightUnitIdsOf(runtime.observersInFlight.values()));
-			const dispatchable = flags.filter((flag) => !flag.observed && !flag.inFlight && flag.unit.settled && flag.tier !== "terminal").length;
+			// Positional dispatch state (task 0f61db18): the hunter fires at the next boundary with
+			// uncovered regions under the budget — no token countdown exists, so the clock line is
+			// a state summary over the coverage scan's dispatchable regions (holes minus what a
+			// live run already claims), not a "N / chunkTokens tok" prediction.
+			const dispatchable = scanCoverage(branch, { inFlight: runtime.inFlightIntervals() }).dispatchable.length;
 
-			// Batch composition (task 59dcd1f8, AC 13): unit range per in-flight batch, e.g.
-			// "units 3-7 as one batch". The in-flight count below still counts RUNS; these lines
-			// name which units each multi-unit run covers (unit indices from the partition).
-			const unitIndexByEndId = new Map(scanUnitFlags(branch).map((flag) => [flag.unit.endId, flag.unit.index] as const));
+			// Batch composition (the region era of task 59dcd1f8's AC 13): region count per
+			// in-flight multi-region batch. The in-flight count below still counts RUNS.
 			const batchLines: string[] = [];
 			for (const run of runtime.observersInFlight.values()) {
-				if (run.unitIds.length <= 1) continue;
-				const indexes = run.unitIds
-					.map((id) => unitIndexByEndId.get(id))
-					.filter((index): index is number => index !== undefined)
-					.sort((a, b) => a - b);
-				if (indexes.length === 0) continue;
-				batchLines.push(
-					indexes.length === 1
-						? `  batch in flight: unit ${indexes[0]}`
-						: `  batch in flight: units ${indexes[0]}-${indexes[indexes.length - 1]} as one batch`,
-				);
+				if (run.intervals.length <= 1) continue;
+				batchLines.push(`  batch in flight: ${run.intervals.length} regions as one batch`);
 			}
 			// The most recent multi-unit run's composition (nothing batched in flight right now).
 			if (batchLines.length === 0 && runtime.lastObserverBatch) {
@@ -114,7 +102,11 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`  active observations: ${folded.activeObservations.length}`,
 				`  next observer: ${disengaged
 					? `clock disengaged — engages at ${observeFloor.toLocaleString()} tok (${(observeFloor - rawTotal).toLocaleString()} to go)`
-					: `unit-based dispatch — ${dispatchable} dispatchable unit${dispatchable === 1 ? "" : "s"} pending (fires at the next settled turn)`}`,
+					: `positional dispatch — ${dispatchable} uncovered region${dispatchable === 1 ? "" : "s"} pending (fires at the next settled turn)`}`,
+				...scanCoverage(branch).gaps.map(
+					(gap) =>
+						`  coverage gap: ${branch[gap.fromIndex]?.timestamp ?? "the start"} to ${branch[gap.toIndex]?.timestamp ?? "the tip"} — attempts exhausted; retry available via /om:retry-obs`,
+				),
 				...(cliffs.length === 0
 					? []
 					: cliffs.map(

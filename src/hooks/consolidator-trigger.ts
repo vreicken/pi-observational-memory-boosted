@@ -23,7 +23,7 @@ import {
 	observationToLine,
 	poolTokens,
 	promotableObservations,
-	scanUnitFlags,
+	scanCoverage,
 	selectPromotionOverflow,
 	sortObservations,
 	unresolvedCliffs,
@@ -77,9 +77,10 @@ export type ConsolidatorBatchNote = {
  * unresolvedCliffs onto the canonical unit scan — task 6090069b AC 7, so NEW sessions keep
  * the anti-cross-window-narration guarantee now that cliffs are never declared).
  *
- * Sources, in order: (a) the scan's EXHAUSTED canonical units — attempt caps hit, no recorded
- * marker — whose end post-dates the batch's first observation, and (b) grandfathered
- * unresolved cliff declarations (cursor-era sessions, read-only). A batch carries the note
+ * Sources, in order: (a) the coverage scan's TERMINAL-GAP regions — the durable gap records
+ * (terminal pending chains, attempt caps hit, no recorded marker — task 0f61db18 AC 8) whose
+ * end post-dates the batch's first observation, and (b) grandfathered unresolved cliff
+ * declarations (cursor-era sessions, read-only). A batch carries the note
  * exactly when at least one promoted observation post-dates the window's end (`timestamp >
  * toTs`): those observations ride across the unobserved window, so the durable files they
  * feed would otherwise narrate over a severed derivation chain without knowing it. A batch
@@ -89,20 +90,20 @@ export type ConsolidatorBatchNote = {
  * head of the batch (span-edge attachment).
  *
  * Timestamps compare lexicographically — both sides share the session clock shape
- * ("YYYY-MM-DDTHH:MM:SS[.NN]"). Superseded (re-observed) windows never appear here: the
- * scan's observed flag and unresolvedCliffs' recordedCovers supersession both derive them
- * out, so an observed region produces no note.
+ * ("YYYY-MM-DDTHH:MM:SS[.NN]"). Superseded (re-observed) windows never appear here: the scan
+ * only derives gaps where the terminal chain's end is still uncovered (a re-observed region
+ * resolves the gap positionally), and unresolvedCliffs' recordedCovers supersession derives
+ * cliff notes out the same way.
  */
 export function consolidatedBatchCoverageNotes(branch: Entry[], promote: Observation[]): ConsolidatorBatchNote[] {
 	if (promote.length === 0) return [];
 	const sorted = sortObservations(promote);
 	const notes: ConsolidatorBatchNote[] = [];
 
-	// New sessions: exhausted units (the same flag scan the compaction gap notices use).
-	for (const flag of scanUnitFlags(branch)) {
-		if (!flag.exhausted) continue;
-		const fromEntry = branch[flag.unit.startIndex];
-		const toEntry = branch[flag.unit.endIndex];
+	// New sessions: terminal-gap regions (the same scan the compaction gap notices use).
+	for (const gap of scanCoverage(branch).gaps) {
+		const fromEntry = branch[gap.fromIndex];
+		const toEntry = branch[gap.toIndex];
 		const toTs = toEntry?.timestamp;
 		if (typeof toTs !== "string") continue; // fail-closed: no resolvable window end, no note
 		const fromTs = fromEntry?.timestamp ?? "the start";

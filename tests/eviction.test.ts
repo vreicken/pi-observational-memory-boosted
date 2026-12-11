@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-	blockingUnitStartIndex,
+	blockingRegionStartIndex,
 	evictableSpansInSlice,
 	evictionRecordStats,
 	filterEvictableSpans,
@@ -230,8 +230,10 @@ describe("scanReserveTokens — the branch-measured reservation", () => {
 		expect(scanReserveTokens(branch as never)).toBeUndefined();
 	});
 
-	it("treats an in-flight unit as blocking even when its attempts are exhausted (the overlay feeds the scan)", () => {
-		// Exhausted unit [u1, r1] renders gap notices at compaction — it does NOT block the cut...
+	it("a terminal chain's region does NOT block — it is the durable gap record (AC 8)", () => {
+		// Exhausted unit [u1, r1] renders gap notices at compaction; positionally it is a
+		// terminal-gap region — coverage for the watermark — so the cut can pass it and the
+		// reserve counts only the fresh tail [u2, r2] (~10k).
 		const branch: TestEntry[] = [
 			rawMessage("u1", "turn one"),
 			toolResultMessage("r1", GIANT),
@@ -239,17 +241,26 @@ describe("scanReserveTokens — the branch-measured reservation", () => {
 			rawMessage("u2", "turn two"),
 			toolResultMessage("r2", GIANT),
 		];
-		const withoutOverlay = scanReserveTokens(branch as never);
-		// Reserve = u2 + r2 only (~10k): the exhausted unit is honest accounting.
-		expect(withoutOverlay).toBeGreaterThan(9_000);
-		expect(withoutOverlay).toBeLessThan(11_000);
-		// ...but an in-flight observer working it DOES block: its commit could un-exhaust the
-		// unit and pull the cutoff deeper — the reserve starts at u1 (~20k).
-		expect(scanReserveTokens(branch as never, new Set(["r1"]))).toBeGreaterThan(20_000);
+		const reserve = scanReserveTokens(branch as never);
+		expect(reserve).toBeGreaterThan(9_000);
+		expect(reserve).toBeLessThan(11_000);
+	});
+
+	it("an in-flight (uncommitted) region blocks inherently — it is an uncovered hole of the scan", () => {
+		// Nothing committed yet at all: the whole branch is one hole, and the reserve is its
+		// full raw mass — no overlay argument needed (the hole IS the claim's region).
+		const branch: TestEntry[] = [
+			rawMessage("u1", "turn one"),
+			toolResultMessage("r1", GIANT),
+			rawMessage("u2", "turn two"),
+			toolResultMessage("r2", GIANT),
+		];
+		const reserve = scanReserveTokens(branch as never);
+		expect(reserve).toBeGreaterThan(10_000);
 	});
 });
 
-describe("blockingUnitStartIndex — where the snap's legal cut region ends", () => {
+describe("blockingRegionStartIndex — where the snap's legal cut region ends", () => {
 	// The same 1-observed + 1-blocking branch shape the scanReserveTokens tests use: the oldest
 	// blocking unit is [u2, r2], whose first source entry sits at branch index 3.
 	function backlogBranch(): TestEntry[] {
@@ -262,9 +273,9 @@ describe("blockingUnitStartIndex — where the snap's legal cut region ends", ()
 		];
 	}
 
-	it("returns the first blocking unit's startIndex — the position snapCutoff never cuts at-or-past", () => {
+	it("returns the first blocking region's start index — the position snapCutoff never cuts at-or-past", () => {
 		const branch = backlogBranch();
-		expect(blockingUnitStartIndex(branch as never)).toBe(3); // u2's index
+		expect(blockingRegionStartIndex(branch as never)).toBe(3); // u2's index
 	});
 
 	it("returns undefined when nothing blocks (the consuming guard is inert)", () => {
@@ -273,21 +284,19 @@ describe("blockingUnitStartIndex — where the snap's legal cut region ends", ()
 			toolResultMessage("r1", GIANT),
 			observationsRecordedEntry("om1", { observations: [observation("2026-05-02T09:00:00")], coversUpToId: "r1" }),
 		];
-		expect(blockingUnitStartIndex(branch as never)).toBeUndefined();
+		expect(blockingRegionStartIndex(branch as never)).toBeUndefined();
 	});
 
-	it("reads the same in-flight overlay the scan reserve reads: an overlaid exhausted unit blocks", () => {
-		// Exhausted [u1, r1] does NOT block on its own; with an in-flight observer overlaid it
-		// becomes the FIRST blocker and the position moves to branch index 0.
+	it("an in-flight region IS the oldest hole — the position moves to its start", () => {
+		// A region a live run is working has committed nothing, so the scan reads it as an
+		// uncovered hole; the blocker position is its first source entry (branch index 0).
 		const branch: TestEntry[] = [
 			rawMessage("u1", "turn one"),
 			toolResultMessage("r1", GIANT),
-			observationsPendingEntry("p1", { coversUpToId: "r1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
 			rawMessage("u2", "turn two"),
 			toolResultMessage("r2", GIANT),
 		];
-		expect(blockingUnitStartIndex(branch as never)).toBe(3); // u2, without the overlay
-		expect(blockingUnitStartIndex(branch as never, new Set(["r1"]))).toBe(0); // u1, with it
+		expect(blockingRegionStartIndex(branch as never)).toBe(0);
 	});
 });
 
@@ -400,7 +409,7 @@ describe("filterEvictableSpans", () => {
 
 	it("rejects an undersized span on the live branch", () => {
 		const branch = coveredObservedTurn();
-		const blockerStartIndex = blockingUnitStartIndex(branch as never);
+		const blockerStartIndex = blockingRegionStartIndex(branch as never);
 		const pending = [span(["u1", "a1", "r1"], branch)];
 		expect(filterEvictableSpans(
 			branch,
@@ -424,13 +433,13 @@ describe("filterEvictableSpans", () => {
 		expect(filterEvictableSpans(
 			branch,
 			[span(["u1", "r1"], branch, "r1")],
-			{ ...BASE_INPUTS, blockerStartIndex: blockingUnitStartIndex(branch as never) },
+			{ ...BASE_INPUTS, blockerStartIndex: blockingRegionStartIndex(branch as never) },
 		)).toEqual([]);
 	});
 
 	it("rejects a stale span whose end is out of the shallow window", () => {
 		const branch = coveredObservedTurn();
-		const blockerStartIndex = blockingUnitStartIndex(branch as never);
+		const blockerStartIndex = blockingRegionStartIndex(branch as never);
 		const pending = [span(["u1", "a1", "r1"], branch)];
 		expect(filterEvictableSpans(branch, pending, { ...BASE_INPUTS, windowTokens: 1, blockerStartIndex })).toEqual([]);
 		// Positive control: one token wider than the suffix behind the span end (u2) and the same
@@ -753,7 +762,7 @@ describe("filterEvictableSpans", () => {
 
 		// Guard #7 alone would keep the span (≈10k of tail after r3 ≥ the 800 target); the
 		// blocker-position guard is what rejects it.
-		expect(blockingUnitStartIndex(branch as never)).toBe(3);
+		expect(blockingRegionStartIndex(branch as never)).toBe(3);
 		expect(filterEvictableSpans(
 			branch,
 			[span(["u3", "r3"], branch, "r3")],
@@ -782,7 +791,7 @@ describe("filterEvictableSpans", () => {
 			"Observation 2026-05-02T10:00:00",
 		]);
 
-		expect(blockingUnitStartIndex(branch as never)).toBe(3);
+		expect(blockingRegionStartIndex(branch as never)).toBe(3);
 		expect(filterEvictableSpans(
 			branch,
 			[span(["u3", "r3"], branch, "r3")],
@@ -813,7 +822,7 @@ describe("filterEvictableSpans", () => {
 			rawMessage("u3", GIANT), // terminates turn 2, and clears the resolved 800-token tail
 		];
 		const inputs: EvictionFlushInputs = { ...BASE_INPUTS, tailTokens: 800, windowTokens: 100_000 };
-		const blockerStartIndex = blockingUnitStartIndex(branch as never);
+		const blockerStartIndex = blockingRegionStartIndex(branch as never);
 		expect(blockerStartIndex).toBe(0);
 
 		// Guard #7 alone keeps it (≈10k of conversation after r2 ≥ the 800 target) …

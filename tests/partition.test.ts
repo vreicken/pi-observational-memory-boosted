@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-	// Partition + scan under test
-	inFlightUnitIdsOf,
+	// Partition + coverage scan under test
 	partitionBranch,
-	scanUnitFlags,
+	scanCoverage,
 	unitTokens,
 } from "../src/ledger/index.js";
 import {
@@ -168,68 +167,61 @@ describe("settled definition (AC 3) — branch-derived", () => {
 	});
 });
 
-describe("scanUnitFlags — the fold (AC 2)", () => {
-	it("a unit is observed iff a recorded marker exists at its canonical end id", () => {
+describe("scanCoverage — the unit-end flag fold is retired (task 0f61db18 AC 2)", () => {
+	it("a recorded marker at a unit end covers the unit span; uncovered units are holes", () => {
 		const branch = [rawMessage("u1", "go"), toolResultMessage("t1", "out")];
-		expect(scanUnitFlags(branch)[0].observed).toBe(false);
+		expect(scanCoverage(branch).markerIntervals).toEqual([]);
 		const withMarker = [
 			...branch,
 			observationsRecordedEntry("r1", { observations: [observation("2026-05-02T10:00:00")], coversUpToId: "t1" }),
 		];
-		expect(scanUnitFlags(withMarker)[0].observed).toBe(true);
+		const scan = scanCoverage(withMarker);
+		expect(scan.markerIntervals).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+		expect(scan.watermark).toBe(1);
 	});
 
-	it("grandfathered markers at non-unit ends do NOT make units observed (AC 8 migration rule)", () => {
+	it("grandfathered markers at non-unit ends contribute NO coverage (AC 3 uniform rule)", () => {
 		const branch = [rawMessage("u1", "go"), toolResultMessage("t1", "out")];
 		// A cursor-era marker whose coversUpToId is not a canonical unit end.
 		const grandfathered = [
 			...branch,
 			observationsRecordedEntry("r1", { observations: [observation("2026-05-02T10:00:00")], coversUpToId: "mid-something" }),
 		];
-		const flags = scanUnitFlags(grandfathered);
-		expect(flags[0].observed).toBe(false);
+		const scan = scanCoverage(grandfathered);
+		expect(scan.markerIntervals).toEqual([]);
+		expect(scan.watermark).toBe(-1);
 	});
 
-	it("exhausted = caps hit (2 primary + 3 fallback) with no recorded marker; tier follows the counters", () => {
+	it("a terminal chain's region is a durable gap record, not a blocking hole (AC 8)", () => {
 		const branch = [
 			rawMessage("u1", "go"),
 			toolResultMessage("t1", "out"),
 			observationsPendingEntry("p1", { coversUpToId: "t1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
 		];
-		const flags = scanUnitFlags(branch);
-		expect(flags[0].tier).toBe("terminal");
-		expect(flags[0].exhausted).toBe(true);
-		expect(flags[0].observed).toBe(false);
-		expect(flags[0].blocking).toBe(false); // exhausted does not block the compaction cut
+		const scan = scanCoverage(branch);
+		expect(scan.gaps).toHaveLength(1);
+		expect(scan.gaps[0]).toMatchObject({ fromOrd: 0, toOrd: 1 });
+		expect(scan.holes).toEqual([]); // the terminal gap does not block the compaction cut
 	});
 
-	it("under-cap pendings keep the unit dispatchable and blocking", () => {
+	it("under-cap pendings keep the region uncovered and dispatchable", () => {
 		const branch = [
 			rawMessage("u1", "go"),
 			toolResultMessage("t1", "out"),
 			observationsPendingEntry("p1", { coversUpToId: "t1", outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
 		];
-		const flags = scanUnitFlags(branch);
-		expect(flags[0].tier).toBe("primary");
-		expect(flags[0].exhausted).toBe(false);
-		expect(flags[0].blocking).toBe(true);
+		const scan = scanCoverage(branch);
+		expect(scan.gaps).toEqual([]);
+		expect(scan.holes).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+		expect(scan.dispatchable).toEqual([{ fromOrd: 0, toOrd: 1 }]);
 	});
 
-	it("inFlight overlay marks the unit and keeps an exhausted unit blocking", () => {
-		const branch = [
-			rawMessage("u1", "go"),
-			toolResultMessage("t1", "out"),
-			observationsPendingEntry("p1", { coversUpToId: "t1", outcome: "failed", primaryAttempts: 2, fallbackAttempts: 3 }),
-		];
-		const inFlight = inFlightUnitIdsOf([{ unitIds: ["t1"] }]);
-		const flags = scanUnitFlags(branch, inFlight);
-		expect(flags[0].inFlight).toBe(true);
-		expect(flags[0].blocking).toBe(true); // in-flight exhausted unit still blocks the cut
-	});
-
-	it("in-flight overlay fed from observersInFlight-shaped values keyed on unitIds lists", () => {
-		expect(inFlightUnitIdsOf([])).toEqual(new Set());
-		expect(inFlightUnitIdsOf([{ unitIds: ["t1"] }, { unitIds: ["t2"] }])).toEqual(new Set(["t1", "t2"]));
+	it("the in-flight overlay removes a claimed region from dispatchable but not from holes", () => {
+		const branch = [rawMessage("u1", "go"), toolResultMessage("t1", "out")];
+		const scan = scanCoverage(branch, { inFlight: [{ fromId: "u1", toId: "t1" }] });
+		expect(scan.dispatchable).toEqual([]);
+		expect(scan.holes).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+		expect(scan.watermark).toBe(-1); // a claim is not coverage
 	});
 });
 
@@ -251,8 +243,8 @@ describe("grandfathered cliff records remain readable, read-only (AC 4 retention
 		];
 		const units = partitionBranch(branch);
 		expect(units).toHaveLength(1);
-		const flags = scanUnitFlags(branch);
-		expect(flags[0].observed).toBe(false);
-		expect(flags[0].tier).toBe("primary"); // cliff alone does not exhaust — it is display state
+		const scan = scanCoverage(branch);
+		expect(scan.markerIntervals).toEqual([]); // a cliff alone carries no coverage — display state
+		expect(scan.gaps).toEqual([]); // and does not exhaust anything
 	});
 });

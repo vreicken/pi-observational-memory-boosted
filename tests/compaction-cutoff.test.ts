@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import { buildCompactionProjection, isSourceEntry, renderSummary } from "../src/ledger/index.js";
 import { boundaryTailProposal, canSkipObserverWait, snapCutoff, snapFirstKeptEntryId } from "../src/hooks/compaction-hook.js";
-import { inFlightUnitIdsOf } from "../src/ledger/index.js";
 import {
 	contextEditEntry,
 	observation,
@@ -71,11 +70,10 @@ describe("snapFirstKeptEntryId", () => {
 		expect(snapFirstKeptEntryId(branch, "raw-6", 9)).toBe("raw-6");
 	});
 
-	it("an in-flight unit bounds the legal region like a fresh one", () => {
-		// Unit raw-3 unobserved but IN FLIGHT: its commit could extend coverage, so the cut
-		// cannot pass it — candidates end at raw-2.
+	it("uncovered material beyond the watermark rides verbatim — the region need not bound at fresh units (AC 7)", () => {
+		// All three units are covered; the snap candidates are their ends.
 		const branch = unitBranch(["raw-1", "raw-2", "raw-4"]);
-		const snap = snapCutoff(branch, "raw-6", 45, new Set(["raw-3"]));
+		const snap = snapCutoff(branch, "raw-6", 45);
 		// Tails inside the region: raw-1 → 50, raw-2 → 40. 45 ties; the earlier wins.
 		expect(snap).toEqual({ firstKeptId: "raw-2", tail: 50 });
 	});
@@ -146,13 +144,12 @@ describe("canSkipObserverWait (R5 fast path)", () => {
 		// A batch run over units raw-5+raw-6 registers BOTH ids. The snap's legal region ends
 		// before the batch's oldest unit (raw-5), exactly as a solo in-flight observer on it
 		// would force — the cut lands at the raw-4 boundary and never into the batch's range.
-		const batched = snapCutoff(branch, "raw-6", 20, inFlightUnitIdsOf([{ unitIds: ["raw-5", "raw-6"] }]));
-		expect(batched).toEqual({ firstKeptId: "raw-5", tail: 20 });
-		// R5: every contained unit ends at-or-after the cutoff → the wait is skippable.
-		expect(canSkipObserverWait(branch, batched.firstKeptId, batched.tail, 20, [{ unitIds: ["raw-5", "raw-6"] }])).toBe(true);
-		// But a batch whose OLDEST unit lies before the cutoff blocks the wait (its commits
-		// could still enter the projection) — the batch is treated as covering its whole range.
-		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ unitIds: ["raw-2", "raw-5"] }])).toBe(false);
+		// R5 with interval claims: the batch claims [raw-5 .. raw-6]; its START is at the
+		// cutoff → the wait is skippable.
+		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ intervals: [{ fromId: "raw-5", toId: "raw-6" }] }])).toBe(true);
+		// But a run whose OLDEST region starts before the cutoff blocks the wait (its commits
+		// could still enter the projection).
+		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ intervals: [{ fromId: "raw-2", toId: "raw-5" }] }])).toBe(false);
 	});
 
 	it("skips when there are no in-flight observers and the tail is at/under target", () => {
@@ -164,18 +161,18 @@ describe("canSkipObserverWait (R5 fast path)", () => {
 	it("skips when every in-flight observer works a unit at/after the cutoff", () => {
 		// An observer on unit raw-6 (after the raw-5 cutoff) — its commit lands in the
 		// verbatim tail and cannot affect the block or move the snap deeper.
-		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ unitIds: ["raw-6"] }])).toBe(true);
+		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ intervals: [{ fromId: "raw-6", toId: "raw-6" }] }])).toBe(true);
 		// An observer on the cutoff unit itself (raw-5) does not block either.
-		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ unitIds: ["raw-5"] }])).toBe(true);
+		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ intervals: [{ fromId: "raw-5", toId: "raw-5" }] }])).toBe(true);
 	});
 
 	it("waits when an in-flight observer works a unit before the cutoff", () => {
 		// A slow observer still on raw-2 would commit a marker that enters the projection.
-		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ unitIds: ["raw-2"] }])).toBe(false);
+		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ intervals: [{ fromId: "raw-2", toId: "raw-2" }] }])).toBe(false);
 	});
 
-	it("waits when the in-flight unit id does not resolve in the branch", () => {
-		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ unitIds: ["ghost"] }])).toBe(false);
+	it("waits when an in-flight claim's start id does not resolve in the branch", () => {
+		expect(canSkipObserverWait(branch, snap.firstKeptId, snap.tail, 20, [{ intervals: [{ fromId: "ghost", toId: "ghost" }] }])).toBe(false);
 	});
 
 	it("waits when the snapped tail exceeds tailTokens (snap could still move)", () => {
@@ -321,7 +318,7 @@ describe("canSkipObserverWait — the hole clause re-based (only in-flight and t
 	it("an in-flight observer on the live hole at-or-after the cutoff does not block the skip", () => {
 		// Its commit lands at-or-past the cutoff index; deeper candidates cannot beat an
 		// at-or-below-target tail.
-		expect(canSkipObserverWait(branch, "raw-2", 40, 40, [{ unitIds: ["raw-3"] }])).toBe(true);
+		expect(canSkipObserverWait(branch, "raw-2", 40, 40, [{ intervals: [{ fromId: "raw-3", toId: "raw-3" }] }])).toBe(true);
 	});
 
 	it("an exhausted hole past the cutoff no longer blocks the skip", () => {

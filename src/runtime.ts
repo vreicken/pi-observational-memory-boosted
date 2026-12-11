@@ -1,25 +1,15 @@
 import { type Config, DEFAULTS, loadConfig, resolveLimits, sessionContextWindow, type WindowSource } from "./config.js";
 import {
-	inFlightUnitIdsOf,
 	poolTokens,
 	promotableObservations,
 	rawTokensAfterIndex,
-	scanUnitFlags,
+	scanCoverage,
 	sumSessionCost,
 	type Entry,
+	type InFlightInterval,
 } from "./ledger/index.js";
 import type { EvictionSpan } from "./ledger/eviction.js";
 import { StatusController } from "./ui/status-controller.js";
-
-/**
- * Branch index of the last OBSERVED canonical unit's end (−1 when nothing is observed) —
- * the anchor of the footer gauge's legacy unobserved-tail countdown.
- */
-function lastObservedUnitEndIndex(flags: ReturnType<typeof scanUnitFlags>): number {
-	let lastIndex = -1;
-	for (const flag of flags) if (flag.observed) lastIndex = flag.unit.endIndex;
-	return lastIndex;
-}
 
 /**
  * In-process orchestrator state. Event-driven only — no daemon/timer beyond the status
@@ -40,15 +30,15 @@ export class Runtime {
 	memoryRoot = "";
 
 	/**
-	 * In-flight observer subprocesses, keyed by runId. `unitIds` lists EVERY canonical unit the
-	 * run covers, by CANONICAL end-entry id (the units' coversUpToIds) — a single-unit run lists
-	 * one id, a dispatch batch (task 59dcd1f8) lists all its contained units so the compaction
-	 * cut scan, the flag overlay and the R5 wait treat the in-flight run as covering its whole
-	 * unit range. The tier seen at spawn rides along.
+	 * In-flight observer subprocesses, keyed by runId. `intervals` lists EVERY claimed region
+	 * the run covers, by its stable [fromId, toId] id pair (task 0f61db18 — the overlay the
+	 * coverage scan takes; keyed at the region's START, immune to the moving tip that defeated
+	 * end-id registration). A single-region run lists one interval, a multi-region batch lists
+	 * one per region. The tier seen at spawn rides along.
 	 */
 	readonly observersInFlight = new Map<
 		string,
-		{ controller: AbortController; unitIds: string[]; tier?: "primary" | "fallback" }
+		{ controller: AbortController; intervals: InFlightInterval[]; tier?: "primary" | "fallback" }
 	>();
 
 	/** In-flight observer async tasks, so compaction can wait for settled memory state (design R5). */
@@ -63,12 +53,13 @@ export class Runtime {
 	consolidatorController: AbortController | undefined;
 
 	/**
-	 * Ids of the canonical units currently being observed in-flight — the flag scan's overlay
-	 * input (hunter skip, compaction-cut bound). Derived from observersInFlight; no separate
-	 * state to keep in sync.
+	 * The claimed regions of every in-flight observer run — the coverage scan's overlay input
+	 * (hunter skip, R5 wait). Derived from observersInFlight; no separate state to keep in sync.
 	 */
-	inFlightObserverUnitIds(): Set<string> {
-		return inFlightUnitIdsOf(this.observersInFlight.values());
+	inFlightIntervals(): InFlightInterval[] {
+		const intervals: InFlightInterval[] = [];
+		for (const run of this.observersInFlight.values()) intervals.push(...run.intervals);
+		return intervals;
 	}
 
 	/**
@@ -217,17 +208,20 @@ export class Runtime {
 			return;
 		}
 		this.status.setGauges({
-			// LEGACY display placeholder (task 6090069b AC 5): the old "N tokens until the next
-			// observer" clock premise is dead under the unit-based trigger (dispatch fires at the
-			// next settled turn with unobserved units — no token countdown exists). The gauge keeps
-			// rendering for layout stability: the value counts raw tokens past the LAST OBSERVED
-			// canonical unit end (the unobserved tail's size), the max stays `chunkTokens` as a
-			// cosmetic constant. Partition and dispatch never read it.
+			// Positional display (task 0f61db18 AC 2): the value counts raw tokens past the COVERAGE
+			// WATERMARK — the uncovered material the observer clock still owes observations on.
+			// The max stays `chunkTokens` as a cosmetic constant; partition and dispatch never read it.
 			// The pool gauge is the consolidator CLOCK (T4): it reflects the PROMOTABLE pool —
-			// the trigger's actual input — so a raw buffer ballooning behind an unobserved unit
+			// the trigger's actual input — so a raw buffer ballooning behind an unresolved hole
 			// reads honestly as "not consolidating yet", not as a clock past its threshold.
 			// The full raw buffer is visible via /om:status's raw/promotable split.
-			nextValue: rawTokensAfterIndex(branch, lastObservedUnitEndIndex(scanUnitFlags(branch))),
+			nextValue: rawTokensAfterIndex(
+				branch,
+				(() => {
+					const scan = scanCoverage(branch);
+					return scan.watermark >= 0 ? scan.sourceIndexes[scan.watermark] : -1;
+				})(),
+			),
 			nextMax: this.config.chunkTokens,
 			// The pool gauge is the consolidator CLOCK (T4): it reflects the PROMOTABLE pool —
 			// the trigger's actual input — so a raw buffer ballooning behind an unresolved hole

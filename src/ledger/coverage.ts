@@ -149,9 +149,12 @@ export function promotableObservations(branch: Entry[]): PromotableObservations 
  * per-tier attempt slot as a hard failure. `outcome` is honest-accounting metadata carried
  * on the marker (/om:status consumers), not a pacing rule.
  *
- * On `prev === undefined` (first attempt on this unit) pass the unit's canonical end id;
- * the marker starts with count 1 on the named tier, 0 on the other. With `prev` defined the
- * unit id is preserved from prev and `coversUpToId` is ignored.
+ * On `prev === undefined` (first attempt on this region) pass the region's end id; the
+ * marker starts with count 1 on the named tier, 0 on the other. With `prev` defined the
+ * marker RE-KEYS to the passed `coversUpToId` when one is supplied — region growth inherits
+ * the overlapping chain's counters and moves the chain's anchor to the new region end (AC 8:
+ * repeated failures on a GROWING open-span delta reach terminal instead of resetting at
+ * every tip move); with no `coversUpToId` the prev anchor is preserved (unit-keyed callers).
  */
 export function nextPendingAttempt(
 	prev: ObservationsPendingEntryData | undefined,
@@ -166,7 +169,8 @@ export function nextPendingAttempt(
 		// at the cap already exists — one more spawn would exceed it, so this is terminal.
 		if (tier === "primary" && prev.primaryAttempts >= PRIMARY_ATTEMPT_CAP) return undefined;
 		if (tier === "fallback" && prev.fallbackAttempts >= FALLBACK_ATTEMPT_CAP) return undefined;
-		return buildObservationsPendingData(prev.coversUpToId, outcome, primaryAttempts, fallbackAttempts);
+		const anchor = isNonEmptyString(coversUpToId) ? coversUpToId : prev.coversUpToId;
+		return buildObservationsPendingData(anchor, outcome, primaryAttempts, fallbackAttempts);
 	}
 	if (!isNonEmptyString(coversUpToId)) return undefined;
 	return buildObservationsPendingData(

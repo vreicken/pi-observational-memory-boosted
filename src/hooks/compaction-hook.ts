@@ -6,28 +6,31 @@ import { resolveLimits, sessionContextWindow } from "../config.js";
 import {
 	buildCompactionProjection,
 	entryIndexById,
+	isLegalCutPosition,
 	isSourceEntry,
 	isValidCutPoint,
+	partitionBranch,
 	rawTokensAfterIndex,
 	renderSummary,
-	scanUnitFlags,
+	scanCoverage,
 	unresolvedCliffs,
 	type Entry,
 } from "../ledger/index.js";
 
 /**
- * Distinct, branch-resolved coversUpToId indices of committed chunk boundaries, ascending —
- * the OBSERVED canonical unit ends (a recorded marker at the unit's canonical end id).
- * RE-BASED onto the unit scan (task 6090069b AC 6): coveredPrefix is gone;
- * "covered" is the scan's `observed` flag. Used as the coverage proxy for the /om:compact
- * emptiness pre-check (approximate by design): an observed unit boundary is the cheapest
- * proxy for "the projection would hold observations".
+ * Distinct, branch-resolved coverage-atom END indices, ascending — every recorded marker
+ * interval's `coversUpToId` plus every terminal-gap end (task 0f61db18 AC 2: coverage is
+ * positional; an atom end is where the projection's coverage actually stops). Used as the
+ * coverage proxy for the /om:compact emptiness pre-check (approximate by design): a coverage
+ * atom is the cheapest proxy for "the projection would hold observations" — markers carry
+ * observations; terminal gaps render coverage notes.
  */
 export function chunkBoundaryIndices(branch: Entry[]): number[] {
-	return scanUnitFlags(branch)
-		.filter((flag) => flag.observed)
-		.map((flag) => flag.unit.endIndex)
-		.sort((a, b) => a - b);
+	const scan = scanCoverage(branch);
+	const ends: number[] = [];
+	for (const interval of scan.markerIntervals) ends.push(scan.sourceIndexes[interval.toOrd]);
+	for (const gap of scan.gaps) ends.push(gap.toIndex);
+	return [...new Set(ends)].sort((a, b) => a - b);
 }
 
 /** First source entry after `boundaryIndex` that is a valid cut point, or undefined. */
@@ -44,56 +47,38 @@ function firstKeptAfterBoundary(branch: Entry[], boundaryIndex: number): Entry |
  * starts exactly where a unit ends — no unit straddles the cutoff, so nothing is both
  * rendered into the summary and kept verbatim (and nothing is lost).
  *
- * The candidate set is SCAN-DERIVED (task 6090069b AC 6): the legal cut region ends before
- * the oldest canonical unit that is unobserved-under-cap or in-flight (cutting past such a
- * unit would drop unobserved raw content with no observations and no notice — data loss).
- * Exhausted units are honest accounting (they render durable gap notices) and do NOT bound
- * the region. WITHIN the legal region the targeting is today's closest-to-tailTokens rule:
- * among boundaries whose next entry is a valid cut point, pick the one whose resulting tail
- * is closest to `tailTokens`. Falls back to pi's proposal when no boundary qualifies
- * (`tail` undefined).
+ * The candidate set is SCAN-DERIVED (task 0f61db18 AC 2): the legal positions are the
+ * canonical unit ends that are LEGAL CUT POSITIONS — at-or-before the coverage watermark
+ * (contiguous coverage from the region start: marker intervals ∪ terminal gaps) AND not
+ * straddled by any coverage atom (a marker or gap crossing the cutoff would drop its raw
+ * content while excluding its observations / unrendered notice). Uncovered material beyond
+ * the watermark RIDES VERBATIM and blocks nothing — the sub-floor-residual freeze class is
+ * impossible by construction. WITHIN the legal region the targeting is today's
+ * closest-to-tailTokens rule: among boundaries whose next entry is a valid cut point, pick
+ * the one whose resulting tail is closest to `tailTokens`. Falls back to pi's proposal when
+ * no boundary qualifies (`tail` undefined).
  *
- * In-flight overlay: an in-flight observer's unit blocks the cut (its commit could extend
- * the legal region), so `inFlightUnitIds` feeds the scan — callers pass
- * `runtime.inFlightObserverUnitIds()`.
- *
- * Mid-cycle-eviction note (evictObservedEntries): on a branch that contains `context_edit`
- * omissions the snap is unaffected positionally — unit boundaries are source entries
- * (context_edit entries are non-source and skip cleanly), and the OM compaction block folds
- * ONLY `om.observations.recorded`/`dropped` custom entries, so an omitted source can neither
- * double-represent in the summary nor in `details` (which is a MemoryDetails blob only).
- * The raw-token tail estimates below count EVICTED (omitted) entries too, so measured tails
- * run LARGER than the model-visible tail — the snap can therefore cut deeper than the visible
- * geometry suggests. That direction is safe for eviction (deeper cuts fold MORE, never less),
- * but it means eviction must never target spans inside the measured tail: the eviction
- * measured tail: the eviction policy's verbatim-tail guard (src/ledger/eviction.ts) requires
- * a span's depth ≥ the RESOLVED tail (resolveLimits' `tail`, fed by the flush) with this
- * same raw gauge.
+ * In-flight note: an in-flight observer's region always starts beyond the watermark (it was
+ * dispatched over uncovered material and the dispatch overlay keeps later dispatches off it),
+ * so every legal cutoff sits rootward of it — the in-flight overlay cannot bound this scan
+ * (the R5 wait's canSkipObserverWait still reads the overlay for its stability proof).
  */
 export function snapCutoff(
 	branch: Entry[],
 	proposedFirstKeptId: string,
 	tailTokens: number,
-	inFlightUnitIds?: ReadonlySet<string>,
 ): { firstKeptId: string; tail: number | undefined } {
-	const flags = scanUnitFlags(branch, inFlightUnitIds);
-	// The legal region: every unit strictly before the FIRST blocking unit (unobserved-under-
-	// cap or in-flight). Units before it are observed-or-exhausted by construction.
-	let boundOrdinal = flags.length;
-	for (const flag of flags) {
-		if (flag.blocking) {
-			boundOrdinal = flag.unit.index;
-			break;
-		}
-	}
+	const scan = scanCoverage(branch);
 
 	let bestId: string | undefined;
 	let bestTail: number | undefined;
 	let bestDelta = Number.POSITIVE_INFINITY;
 
-	for (const flag of flags) {
-		if (flag.unit.index >= boundOrdinal) continue;
-		const boundaryIndex = flag.unit.endIndex;
+	for (const unit of partitionBranch(branch)) {
+		const boundaryIndex = unit.endIndex;
+		const boundaryOrd = scan.sourceIds.indexOf(unit.endId);
+		if (boundaryOrd === -1) continue;
+		if (!isLegalCutPosition(scan, boundaryOrd)) continue;
 		const firstKept = firstKeptAfterBoundary(branch, boundaryIndex);
 		if (!firstKept) continue;
 		const tail = rawTokensAfterIndex(branch, boundaryIndex);
@@ -116,30 +101,31 @@ export function snapFirstKeptEntryId(branch: Entry[], proposedFirstKeptId: strin
  * Fast-path test: can compaction skip waiting for in-flight observers entirely?
  *
  * The wait exists so just-committed observations are folded before rendering. But an observer
- * only affects the rendered block if its unit's canonical end lands strictly before the
- * cutoff (the projection includes an `om.observations.recorded` entry iff its coverage index
- * is `< index(firstKeptId)` — see `buildCompactionProjection`'s `beforeEntry` boundary).
- * Observers working a unit in the verbatim tail are excluded regardless, so waiting for them
- * is dead time.
+ * run only affects the rendered block if its claimed region reaches rootward of the cutoff
+ * (the projection includes an `om.observations.recorded` marker iff its coverage END lies
+ * strictly before `firstKeptEntryId` — see `buildCompactionProjection`'s `beforeEntry`
+ * boundary). Regions fully inside the verbatim tail are excluded regardless, so waiting for
+ * them is dead time.
  *
- * Re-based onto the unit scan (task 6090069b AC 6). Two conditions must hold for a truly
- * no-op skip (identical block AND identical cutoff):
+ * Re-based onto the positional overlay (task 0f61db18 AC 2). Two conditions must hold for a
+ * truly no-op skip (identical block AND identical cutoff):
  *  1. The snapped cutoff's tail is already `<= tailTokens`. Then the snap is provably stable
- *     under any later commit: the legal cut region only ever EXTENDS deeper (units become
- *     observed/exhausted-resolved, never the reverse), and every new candidate boundary is
- *     deeper than every current one — deeper means a larger measured tail, hence a delta no
- *     smaller than the current best's (the old unresolved-pending clause dissolves: commits
- *     beyond the cutoff can only add tipward candidates, whose smaller tails are also
- *     farther from an at-or-below-target tail).
- *  2. Every in-flight observer's unit lies at-or-after the cutoff entry (none can enter the
- *     projection). Unresolved ids are treated conservatively as "before" → wait.
+ *     under any later commit: the legal region only ever EXTENDS deeper (coverage grows,
+ *     never shrinks), and every new candidate boundary is deeper than every current one —
+ *     deeper means a larger measured tail, hence a delta no smaller than the current best's.
+ *  2. Every in-flight claim's region starts at-or-after the cutoff entry (none can enter the
+ *     projection). An unresolvable claim id is treated conservatively as "before" → wait.
+ *
+ * In practice condition 2 always holds (a dispatched region starts beyond the watermark, and
+ * every legal cutoff sits at-or-before the watermark); the check is the structural safety
+ * net that keeps the skip provable rather than assumed.
  */
 export function canSkipObserverWait(
 	branch: Entry[],
 	snappedFirstKeptId: string,
 	snappedTail: number | undefined,
 	tailTokens: number,
-	observersInFlight: Iterable<{ unitIds: readonly string[] }>,
+	observersInFlight: Iterable<{ intervals: readonly { fromId: string; toId: string }[] }>,
 ): boolean {
 	// Condition 1: snap is only stable under skipped observers when its tail is already <= target.
 	if (snappedTail === undefined || snappedTail > tailTokens) return false;
@@ -148,12 +134,12 @@ export function canSkipObserverWait(
 	const cutoffIndex = indexes.get(snappedFirstKeptId);
 	if (cutoffIndex === undefined) return false; // can't reason about the boundary → wait
 
-	// Condition 2: every unit covered by an in-flight run must end at-or-after the cutoff. A
-	// dispatch batch (task 59dcd1f8) lists ALL its contained unit ids, so an in-flight batch
-	// blocks the wait unless every one of its units lies at-or-past the cutoff.
-	for (const { unitIds } of observersInFlight) {
-		for (const unitId of unitIds) {
-			const idx = indexes.get(unitId);
+	// Condition 2: every region claimed by an in-flight run must START at-or-after the cutoff.
+	// A multi-region batch (AC 4) lists ALL its claimed intervals, so an in-flight batch blocks
+	// the wait unless every one of its regions lies at-or-past the cutoff.
+	for (const run of observersInFlight) {
+		for (const { fromId } of run.intervals) {
+			const idx = indexes.get(fromId);
 			if (idx === undefined || idx < cutoffIndex) return false;
 		}
 	}
@@ -225,12 +211,12 @@ export function emptyBlockWarning(contextTokens: number | null | undefined, cont
 
 /**
  * Coverage-gap notice lines for one compaction: ONE mechanical deterministic line per
- * EXHAUSTED canonical unit (attempt caps hit, no recorded marker) whose end lies strictly
- * before the snapped cutoff, plus — for GRANDFATHERED cursor-era sessions — one line per
- * unresolved cliff whose declared region lies strictly before the cutoff (an unresolved
- * cliff AT-or-past the cutoff rides verbatim in the tail — accounted-for content the model
- * still sees raw; new sessions never declare cliffs, so the exhausted-unit scan is the only
- * source there). Exhausted units AT-or-past the cutoff ride verbatim in the tail.
+ * TERMINAL-GAP region (the durable gap record — a terminal pending chain, AC 8) whose end
+ * lies strictly before the snapped cutoff, plus — for GRANDFATHERED cursor-era sessions — one
+ * line per unresolved cliff whose declared region lies strictly before the cutoff (an
+ * unresolved cliff AT-or-past the cutoff rides verbatim in the tail — accounted-for content
+ * the model still sees raw; new sessions never declare cliffs, so the terminal-gap scan is
+ * the only source there). Gaps AT-or-past the cutoff ride verbatim in the tail.
  *
  * All windows are derived from entry timestamps at render time (raw entries survive
  * compaction, so ids stay resolvable after any number of cuts); the lines are regenerated
@@ -242,15 +228,11 @@ export function coverageGapNoticeLines(branch: Entry[], firstKeptId: string): st
 	const cutoff = indexes.get(firstKeptId) ?? -1;
 	const lines: string[] = [];
 
-	// New sessions: exhausted units, scan-derived from durable attempt flags.
-	for (const flag of scanUnitFlags(branch)) {
-		if (!flag.exhausted) continue;
-		const end = flag.unit.endIndex;
-		if (end >= cutoff) continue;
-		const fromEntry = branch[flag.unit.startIndex];
-		const toEntry = branch[end];
-		const fromTs = fromEntry?.timestamp ?? "the start";
-		const toTs = toEntry?.timestamp ?? "the tip";
+	// New sessions: terminal-gap regions, scan-derived from the terminal pending chains.
+	for (const gap of scanCoverage(branch).gaps) {
+		if (gap.toIndex >= cutoff) continue;
+		const fromTs = branch[gap.fromIndex]?.timestamp ?? "the start";
+		const toTs = branch[gap.toIndex]?.timestamp ?? "the tip";
 		lines.push(
 			`no observations exist for this window between ${fromTs} and ${toTs}; observation attempts were exhausted`,
 		);
@@ -338,7 +320,7 @@ export async function prepareCompactionDraft(
 	// Compute the snap from the CURRENT (pre-wait) branch. The snap only reads the canonical
 	// partition + committed markers (fixed at entry), so this is safe to do before any wait
 	// and lets us decide whether the wait is needed at all.
-	let snap = snapCutoff(branch, proposal, tailTokens, runtime.inFlightObserverUnitIds());
+	let snap = snapCutoff(branch, proposal, tailTokens);
 
 	// R5 fast path: skip the wait when no in-flight observer can affect this compaction
 	// (its unit lands in the verbatim tail and the snap is stable). Otherwise wait for

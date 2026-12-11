@@ -92,6 +92,22 @@ export interface Config {
 	 */
 	imminenceMarginPercent: number;
 	/**
+	 * Tip-dispatch floor (task 0f61db18 AC 5/AC 6): the NEVER-WAIVED minimum for both turn_end
+	 * tip lanes — the forced (gauge-threshold) lane and the optional freshness lane. The turn_end
+	 * tip lanes dispatch the open tip's uncovered delta only once its SERIALIZED estimate
+	 * (estimateStringTokens, the batch-sizing metric) reaches this floor; pressure overrides the
+	 * WAIT, never the MINIMUM (owner ruling 2026-12-09). agent_end's separate trivial minimum is
+	 * an implementer constant (AGENT_END_TIP_MIN_TOKENS), not a dial.
+	 */
+	tipDispatchFloorTokens: number;
+	/**
+	 * The freshness lane (task 0f61db18 AC 6), default OFF — respect the spin. Enabled: turn_end
+	 * dispatches the open tip's uncovered delta once it reaches `tipDispatchFloorTokens`, with no
+	 * gauge condition. Disabled: turn_end dispatches only through the FORCED lane — the live
+	 * context gauge at-or-past the eviction-imminence line AND the delta at-or-past the floor.
+	 */
+	tipDispatchFreshnessLane: boolean;
+	/**
 	 * Target size of `.memory/JOURNEY.md`, the running descriptive project history the
 	 * consolidator appends to and pushes into every compaction block. When the file grows past
 	 * this, the consolidator compresses its oldest entries (recent history stays detailed).
@@ -156,6 +172,8 @@ export const DEFAULTS: Config = {
 	engageObserverPercent: 30,
 	dispatchBatchTokens: 5_000,
 	dispatchBatchPercent: 5,
+	tipDispatchFloorTokens: 5_000,
+	tipDispatchFreshnessLane: false,
 	tailTokens: 20_000,
 	tailPercent: 10,
 	imminenceMarginPercent: 10,
@@ -238,6 +256,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 		"consolidateAtPoolTokens",
 		"compactAtContextTokens",
 		"dispatchBatchTokens",
+		"tipDispatchFloorTokens",
 		"tailTokens",
 		"journeyTargetTokens",
 		"observerConcurrency",
@@ -266,6 +285,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>, base: Config): 
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
 	if (typeof value.evictObservedEntries === "boolean") normalized.evictObservedEntries = value.evictObservedEntries;
+	if (typeof value.tipDispatchFreshnessLane === "boolean") normalized.tipDispatchFreshnessLane = value.tipDispatchFreshnessLane;
 	const workerExtensions = stringListOrUndefined(value.workerExtensions);
 	if (workerExtensions !== undefined) normalized.workerExtensions = workerExtensions;
 	if (isRecord(value.models)) {

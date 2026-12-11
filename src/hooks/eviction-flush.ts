@@ -24,7 +24,7 @@ import type {
 	TurnEndEvent,
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { blockingUnitStartIndex, confirmedEvictionSpans, filterEvictableSpans, omissionTargetIds, rawTokensSinceLastCompaction, resolveImminenceMargin, scanReserveTokens, spanEvictionDrafts, type EvictionSpan, type Entry } from "../ledger/index.js";
+import { blockingRegionStartIndex, confirmedEvictionSpans, filterEvictableSpans, omissionTargetIds, rawTokensSinceLastCompaction, resolveImminenceMargin, scanReserveTokens, spanEvictionDrafts, type EvictionSpan, type Entry } from "../ledger/index.js";
 import { resolveLimits, sessionContextWindow } from "../config.js";
 import type { Runtime } from "../runtime.js";
 import { reserveTailMeasurement } from "./compaction-hook.js";
@@ -71,14 +71,14 @@ export function evaluateEvictionFlush(
 	// raw mass from the oldest blocking unit's start to the tip (in-flight overlay included);
 	// with nothing blocking it is the region the next snap keeps, measured with the same snap
 	// arithmetic (`reserveTailMeasurement`), which lands near the resolved tail target.
-	const inFlightUnitIds = runtime.inFlightObserverUnitIds();
-	const scanReserve = scanReserveTokens(branch, inFlightUnitIds) ?? reserveTailMeasurement(branch, resolvedTail);
+	const scanReserve = scanReserveTokens(branch) ?? reserveTailMeasurement(branch, resolvedTail);
 	const imminenceMargin = resolveImminenceMargin(scanReserve, runtime.config.imminenceMarginPercent, window);
-	// The blocker position comes from the SAME scan family as the reserve (the unit flag scan
-	// with the same in-flight overlay) — never from the margin: under the percent-cap formula
-	// the margin is smaller than the reserve, and reusing it would reopen the defect band
-	// (task 2640d952). `undefined` (nothing blocks) leaves the guard inert.
-	const blockerStartIndex = blockingUnitStartIndex(branch, inFlightUnitIds);
+	// The blocker position comes from the SAME scan as the reserve (the coverage scan's holes —
+	// in-flight regions included inherently, they have committed nothing) — never from the
+	// margin: under the percent-cap formula the margin is smaller than the reserve, and reusing
+	// it would reopen the defect band (task 2640d952). `undefined` (nothing blocks) leaves the
+	// guard inert.
+	const blockerStartIndex = blockingRegionStartIndex(branch);
 	const spans = filterEvictableSpans(branch, pending, {
 		minTokens: runtime.config.evictionMinTokens,
 		tailTokens: resolvedTail,

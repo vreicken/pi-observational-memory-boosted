@@ -130,9 +130,12 @@ describe("observationalMemory wiring", () => {
 		expect([...harness.commands.keys()].sort()).toEqual(["om", "om:backfill", "om:compact", "om:consolidate", "om:reconnect-providers", "om:retry-obs", "om:status"]);
 		expect(harness.handlers.get("session_start")).toHaveLength(1);
 		expect(harness.handlers.get("session_shutdown")).toHaveLength(1);
-		// observer trigger + consolidation trigger + eviction flush + compaction trigger all ride turn_end.
-		expect(harness.handlers.get("turn_end")).toHaveLength(4);
+		// observer trigger (hunter) + observer trigger (tip lane) + consolidation trigger +
+		// eviction flush + compaction trigger all ride turn_end.
+		expect(harness.handlers.get("turn_end")).toHaveLength(5);
 		expect(harness.handlers.get("agent_start")).toHaveLength(2);
+		// The agent_end tip lane (task 0f61db18 AC 5): moment-1 dispatch.
+		expect(harness.handlers.get("agent_end")).toHaveLength(1);
 		expect(harness.handlers.get("agent_before_settle")).toHaveLength(1);
 		expect(harness.handlers.get("session_before_compact")).toHaveLength(1);
 	});
