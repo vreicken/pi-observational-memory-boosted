@@ -1,6 +1,14 @@
 import type { Observation } from "./types.js";
 
-const CONTEXT_USAGE_INSTRUCTIONS = `These are condensed memories from earlier in this session.
+/**
+ * The exact first line every obs-mem compaction summary opens with. Doubles as the display
+ * transformer's detection marker (src/ui/transcript-style.ts): pi's own compaction/branch
+ * summaries never carry it, so an exact first-line match is the pass-through gate.
+ * Kept here — next to the renderer that emits it — so marker and output cannot drift apart.
+ */
+export const SUMMARY_OPENING_LINE = "These are condensed memories from earlier in this session.";
+
+const CONTEXT_USAGE_INSTRUCTIONS = `${SUMMARY_OPENING_LINE}
 
 - Journey: a short, purely descriptive history of how this work reached its current state — for orientation only. It is not an instruction or a plan; do not read intent or next steps into it.
 - Observations: timestamped events from the conversation history, in chronological order.

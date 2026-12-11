@@ -24,6 +24,7 @@ import { registerConsolidatorTrigger } from "./hooks/consolidator-trigger.js";
 import { registerEvictionFlush } from "./hooks/eviction-flush.js";
 import { registerObserverTrigger } from "./hooks/observer-trigger.js";
 import { OM_ENABLED, type Entry } from "./ledger/index.js";
+import { registerTranscriptStyling } from "./ui/transcript-style.js";
 import { ensureSessionMemory } from "./memory/session.js";
 import { Runtime } from "./runtime.js";
 
@@ -39,6 +40,12 @@ function readGateFromLedger(branch: Entry[]): boolean | undefined {
 
 export default function observationalMemory(pi: ExtensionAPI): void {
 	const runtime = new Runtime();
+
+	// Display-only transcript styling: one marker-gated markdown transformer (summary/custom
+	// surfaces) + the five OM entry renderers. Registration is gate-independent — the
+	// transformer is a byte-identical no-op on anything obs-mem did not write, and entry
+	// renderers only fire on custom types obs-mem itself appends.
+	registerTranscriptStyling(pi);
 
 	function attachIfEnabled(ctx: ExtensionContext): void {
 		if (runtime.enabled && ctx.mode === "tui" && ctx.hasUI && ctx.ui) {

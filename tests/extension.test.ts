@@ -46,6 +46,10 @@ type Harness = {
 	notifications: Notification[];
 	statusText: Array<string | undefined>;
 	widgets: Array<string[] | undefined>;
+	/** Captured registerMarkdownTransformer registrations (one per extension). */
+	markdownTransformers: Array<{ transformer: (markdown: string, ctx: unknown) => string; options: unknown }>;
+	/** Captured registerEntryRenderer registrations, keyed in registration order. */
+	entryRenderers: Array<{ customType: string; renderer: (entry: unknown, options: unknown, theme: unknown) => unknown }>;
 	ctx: CtxStub;
 };
 
@@ -72,6 +76,8 @@ function makeHarness(cwd: string, opts: { hasUI?: boolean; mode?: HostMode; bran
 	const notifications: Notification[] = [];
 	const statusText: Array<string | undefined> = [];
 	const widgets: Array<string[] | undefined> = [];
+	const markdownTransformers: Harness["markdownTransformers"] = [];
+	const entryRenderers: Harness["entryRenderers"] = [];
 
 	const pi = {
 		on: (event: string, handler: EventHandler) => {
@@ -79,6 +85,12 @@ function makeHarness(cwd: string, opts: { hasUI?: boolean; mode?: HostMode; bran
 		},
 		registerCommand: (name: string, options: CommandOpts) => commands.set(name, options),
 		appendEntry: (customType: string, data?: unknown) => appended.push({ customType, data }),
+		registerMarkdownTransformer: (transformer: Harness["markdownTransformers"][number]["transformer"], options: unknown) =>
+			markdownTransformers.push({ transformer, options }),
+		registerEntryRenderer: (
+			customType: string,
+			renderer: Harness["entryRenderers"][number]["renderer"],
+		) => entryRenderers.push({ customType, renderer }),
 		sendMessage: () => {},
 	} as unknown as ExtensionAPI;
 
@@ -102,7 +114,7 @@ function makeHarness(cwd: string, opts: { hasUI?: boolean; mode?: HostMode; bran
 	};
 
 	observationalMemory(pi);
-	return { handlers, commands, appended, notifications, statusText, widgets, ctx };
+	return { handlers, commands, appended, notifications, statusText, widgets, markdownTransformers, entryRenderers, ctx };
 }
 
 async function invokeCommand(harness: Harness, name: string, args: string): Promise<void> {
@@ -138,6 +150,26 @@ describe("observationalMemory wiring", () => {
 		expect(harness.handlers.get("agent_end")).toHaveLength(1);
 		expect(harness.handlers.get("agent_before_settle")).toHaveLength(1);
 		expect(harness.handlers.get("session_before_compact")).toHaveLength(1);
+	});
+
+	it("registers exactly one markdown transformer on the summary+custom surfaces", () => {
+		const harness = makeHarness(cwd);
+		expect(harness.markdownTransformers).toHaveLength(1);
+		const { options } = harness.markdownTransformers[0];
+		expect(options).toEqual({ messageTypes: ["summary", "custom"] });
+	});
+
+	it("registers entry renderers for exactly the five OM custom types", () => {
+		const harness = makeHarness(cwd);
+		expect(harness.entryRenderers.map((r) => r.customType).sort()).toEqual(
+			[
+				"om.cost",
+				"om.enabled",
+				"om.observations.dropped",
+				"om.observations.pending",
+				"om.observations.recorded",
+			].sort(),
+		);
 	});
 
 	it("no gate entry: defaults to enabledByDefault (on) and /om off persists the override", async () => {
