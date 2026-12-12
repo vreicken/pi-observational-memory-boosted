@@ -65,13 +65,44 @@ export function atomicWrite(path: string, content: string): void {
 }
 
 /**
- * Resolve a (possibly relative) path and confirm it stays inside `.memory/`. Returns the
- * absolute path, or undefined if it escapes the sandbox. The consolidator's scoped tools use
- * this to reject any path outside `.memory/` (design risk 6).
+ * Normalize a requested path string BEFORE resolving it against the sandbox root:
+ * win32 backslashes become `/`, then leading `./` and `.memory/` segments are stripped
+ * (repeatedly, so `./.memory/.memory/x` collapses too). Empty remainder = the root itself.
+ *
+ * Why: the sandbox root IS the session's `.memory/<sessionId>/` directory, but the prose
+ * contract (kickoff prompt, CONSOLIDATOR_SYSTEM, tool descriptions) speaks project-relative
+ * `.memory/…` paths, and a model can also invent them. Without normalization such a request
+ * resolves one level too deep (a nested `<root>/.memory/` dir the child's own ls/grep can
+ * never see — both skip dot-names), orphaning JOURNEY.md and topic files from INDEX.md.
+ * With it, every `.memory/…` mention is true from the child's view: it lands at the root.
+ * Backslashes are normalized on all platforms: the only producer of `\` separators here is
+ * a model quoting a win32 path, and a literal `.memory\x.md` POSIX filename is not a shape
+ * anything in this repo writes.
+ */
+function normalizeMemoryRequest(requestedPath: string): string {
+	let p = requestedPath.replace(/\\/g, "/");
+	let prev: string;
+	do {
+		prev = p;
+		p = p.replace(/^\.\/+/, "").replace(/^\.memory\/+/, "");
+		// A bare `.memory` (no trailing segment) means the root itself — there is no legit file
+		// of that name in the sandbox, only the nested-dir bug shape.
+		if (p === ".memory") p = "";
+	} while (p !== prev);
+	return p;
+}
+
+/**
+ * Resolve a (possibly relative) path against the session memory sandbox root and confirm it
+ * stays inside. Returns the absolute path, or undefined if it escapes the sandbox. A leading
+ * `.memory/` segment (and `./`, win32 `\`) is normalized away first (see
+ * normalizeMemoryRequest), so prose-style `.memory/JOURNEY.md` requests land at the root.
+ * The consolidator's scoped tools use this to reject any path outside the sandbox
+ * (design risk 6).
  */
 export function resolveWithinMemory(root: string, requestedPath: string): string | undefined {
 	const base = resolve(root);
-	const abs = resolve(base, requestedPath);
+	const abs = resolve(base, normalizeMemoryRequest(requestedPath));
 	const rel = relative(base, abs);
 	if (rel === "" || rel === ".") return abs; // the session memory root itself
 	if (rel.startsWith("..") || resolve(base, rel) !== abs) return undefined;

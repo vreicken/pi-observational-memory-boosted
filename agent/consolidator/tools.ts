@@ -13,7 +13,7 @@ import { join, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Static } from "typebox";
-import { atomicWrite } from "../../src/memory/paths.js";
+import { atomicWrite, resolveWithinMemory } from "../../src/memory/paths.js";
 
 type ToolText = { content: { type: "text"; text: string }[]; details: unknown };
 
@@ -25,20 +25,30 @@ function fail(text: string): ToolText {
 	return { content: [{ type: "text" as const, text: `Error: ${text}` }], details: { error: true } };
 }
 
-/** Resolve a requested path against the sandbox root, or return undefined if it escapes. */
+/**
+ * Resolve a requested path against the sandbox root, or return undefined if it escapes.
+ * The ONE shared resolver (src/memory/paths.ts resolveWithinMemory) — the parent-side readers
+ * (journeyPath/listTopics) and this child-side scoping must never drift apart, and its
+ * normalization is what makes prose-style `.memory/…` requests land at the root instead of a
+ * nested `<root>/.memory/` dir the child can never see again (its ls/grep skip dot-names).
+ */
 function scoped(root: string, requested: string): string | undefined {
-	const abs = resolve(root, requested);
-	const rel = relative(root, abs);
-	if (rel === "") return abs;
-	if (rel.startsWith("..")) return undefined;
-	return abs;
+	return resolveWithinMemory(root, requested);
 }
 
 const ReadSchema = Type.Object({
-	path: Type.String({ description: "Path inside .memory/, e.g. 'auth.md' or '.memory/auth.md'." }),
+	path: Type.String({
+		description:
+			"Path inside the memory sandbox, e.g. 'auth.md' or '.memory/auth.md' — both resolve to the " +
+			"same file: the sandbox root IS the .memory/ directory, so a leading '.memory/' is stripped.",
+	}),
 });
 const WriteSchema = Type.Object({
-	path: Type.String({ description: "Path inside .memory/ to (over)write, e.g. 'auth.md'." }),
+	path: Type.String({
+		description:
+			"Path inside the memory sandbox to (over)write, e.g. 'auth.md' — bare filenames land at the " +
+			"sandbox root (a leading '.memory/' is stripped, not created).",
+	}),
 	content: Type.String({ description: "Full file content, including YAML front-matter." }),
 });
 const EditSchema = Type.Object({
@@ -47,11 +57,11 @@ const EditSchema = Type.Object({
 	newText: Type.String({ description: "Replacement text." }),
 });
 const LsSchema = Type.Object({
-	path: Type.Optional(Type.String({ description: "Subdirectory inside .memory/. Defaults to .memory/ root." })),
+	path: Type.Optional(Type.String({ description: "Subdirectory inside the sandbox. Defaults to the sandbox root." })),
 });
 const GrepSchema = Type.Object({
 	pattern: Type.String({ description: "JavaScript regular expression to search for." }),
-	path: Type.Optional(Type.String({ description: "Restrict to this file/subdir inside .memory/." })),
+	path: Type.Optional(Type.String({ description: "Restrict to this file/subdir inside the sandbox." })),
 });
 
 type ReadInput = Static<typeof ReadSchema>;

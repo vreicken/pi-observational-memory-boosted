@@ -23,14 +23,36 @@ function writeTopic(filename: string, content: string): void {
 }
 
 describe("resolveWithinMemory", () => {
-	it("resolves paths inside .memory/", () => {
+	it("resolves paths inside the sandbox", () => {
 		expect(resolveWithinMemory(root, "auth.md")).toBe(join(root, "auth.md"));
-		expect(resolveWithinMemory(root, ".memory/auth.md")).toBe(join(root, ".memory", "auth.md"));
+		expect(resolveWithinMemory(root, "sub/auth.md")).toBe(join(root, "sub", "auth.md"));
 	});
 
-	it("rejects paths that escape the sandbox", () => {
+	it("normalizes a leading .memory/ segment to the root (prose contract: the sandbox root IS .memory)", () => {
+		// The consolidator prose and a wayward model speak project-relative `.memory/…` paths;
+		// resolving them literally would nest one level too deep (task bfbbffd2), orphaning
+		// JOURNEY.md and topics from INDEX.md. The shared resolver strips the segment instead.
+		expect(resolveWithinMemory(root, ".memory/auth.md")).toBe(join(root, "auth.md"));
+		expect(resolveWithinMemory(root, ".memory/JOURNEY.md")).toBe(join(root, "JOURNEY.md"));
+		expect(resolveWithinMemory(root, "./.memory/auth.md")).toBe(join(root, "auth.md"));
+		expect(resolveWithinMemory(root, ".memory/.memory/auth.md")).toBe(join(root, "auth.md"));
+		// Win32 backslash form: the only producer of `\` separators here is a model quoting a
+		// win32 path; normalized on every platform (win32 `path` would handle it natively, POSIX
+		// would treat it as a literal filename).
+		expect(resolveWithinMemory(root, ".memory\\auth.md")).toBe(join(root, "auth.md"));
+	});
+
+	it("collapses a bare .memory request to the sandbox root itself", () => {
+		expect(resolveWithinMemory(root, ".memory")).toBe(root);
+		expect(resolveWithinMemory(root, ".memory/")).toBe(root);
+	});
+
+	it("rejects paths that escape the sandbox (normalization does not weaken escape rejection)", () => {
 		expect(resolveWithinMemory(root, "../secret.txt")).toBeUndefined();
 		expect(resolveWithinMemory(root, "../../etc/passwd")).toBeUndefined();
+		// A `.memory/` prefix is stripped first, then the escape check applies to the remainder.
+		expect(resolveWithinMemory(root, ".memory/../../etc/passwd")).toBeUndefined();
+		expect(resolveWithinMemory(root, ".memory/../secret.txt")).toBeUndefined();
 	});
 });
 

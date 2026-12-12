@@ -33,6 +33,7 @@ import {
 import { nowTimestamp } from "../ledger/serialize.js";
 import { renderIndexFile } from "../memory/index-render.js";
 import { atomicWrite, indexPath, listTopics, readJourney } from "../memory/paths.js";
+import { reconcileNestedMemoryDir, type NestedMemoryReconciliation } from "../memory/reconcile.js";
 import type { Runtime } from "../runtime.js";
 import { resolveWorkerExtensionEntries } from "../spawn/extensions.js";
 import { buildWorkerArgv, buildWorkerEnv, spawnWorker } from "../spawn/launch.js";
@@ -170,7 +171,7 @@ function renderBatchObservationLines(promote: Observation[], notes: Consolidator
  * to the `-p` message with no separator, so the visible seam is the leading blank line on
  * the instruction; the data blocks still land ABOVE it in the recorded message.
  */
-function buildConsolidatorPrompt(
+export function buildConsolidatorPrompt(
 	memoryRoot: string,
 	promote: Observation[],
 	journeyTargetTokens: number,
@@ -202,6 +203,47 @@ function buildConsolidatorPrompt(
 			"line, acknowledge the discontinuity in place — a JOURNEY segment or topic file drawing on observations " +
 			"from both sides of the note must not narrate across the gap it marks. Finish with a one-sentence confirmation.",
 	};
+}
+
+/**
+ * Backstop (task bfbbffd2 AC 4): after a consolidator exit — clean OR failed — detect and
+ * reconcile a nested `<memoryRoot>/.memory/` dir the child may have written (model-invented
+ * paths no static test can reach, plus dirs stranded by older builds). Warns via the worker
+ * error channel (runtime.lastWorkerError + notify) when anything moved; swallows every
+ * failure so the dispatch itself never crashes over a backstop.
+ */
+function reconcileAfterConsolidator(runtime: Runtime, ctx: TriggerCtx): NestedMemoryReconciliation | undefined {
+	try {
+		const summary = reconcileNestedMemoryDir(runtime.memoryRoot);
+		if (!summary || (summary.migrated.length === 0 && summary.discarded.length === 0 && summary.errors.length === 0)) {
+			return summary;
+		}
+		const parts: string[] = [];
+		if (summary.migrated.length > 0) parts.push(`migrated ${summary.migrated.join(", ")}`);
+		if (summary.discarded.length > 0) parts.push(`discarded ${summary.discarded.join(", ")}`);
+		if (summary.errors.length > 0) parts.push(`FAILED: ${summary.errors.join("; ")}`);
+		const message = `om: reconciled nested .memory/ dir after consolidator run — ${parts.join("; ")}`;
+		runtime.lastWorkerError = message;
+		if (ctx.hasUI) ctx.ui?.notify(message, "warning");
+		return summary;
+	} catch (error) {
+		// The backstop must never crash dispatch; a persistently failing reconciliation retries
+		// on the next consolidator run.
+		runtime.lastWorkerError = `om: nested .memory/ reconciliation failed: ${
+			error instanceof Error ? error.message : String(error)
+		}`;
+		return undefined;
+	}
+}
+
+/**
+ * Append the reconciliation outcome to a failure message so a failed run's warning is not
+ * silently overwritten by the failure error that follows it: the files were still migrated,
+ * and /om:status should show both facts. Unchanged when there was nothing to reconcile.
+ */
+function withReconciliation(failureMessage: string, reconciled: NestedMemoryReconciliation | undefined): string {
+	if (!reconciled || reconciled.errors.length > 0) return failureMessage;
+	return `${failureMessage}; nested .memory/ dir reconciled (migrated ${reconciled.migrated.length}, discarded ${reconciled.discarded.length})`;
 }
 
 export function evaluateConsolidatorTrigger(pi: ExtensionAPI, runtime: Runtime, ctx: TriggerCtx): void {
@@ -263,10 +305,13 @@ async function dispatchConsolidator(
 		});
 		const env = buildWorkerEnv("consolidator", { memoryRoot: runtime.memoryRoot, runId });
 		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, stdin: stdinPayload, signal: controller.signal });
+		// Backstop (AC 4): reconciliation runs BEFORE the exit-code check — a failed run strands
+		// files too — and before the INDEX re-render below, so migrated topics already appear.
+		const reconciled = reconcileAfterConsolidator(runtime, ctx);
 		// Capture cost before the exit-code check so a partial run's spend is still recorded.
 		recordWorkerCost(pi, runtime, ctx, "consolidator", runId);
 		if (exit.code !== 0) {
-			throw new Error(workerFailureMessage("consolidator", exit));
+			throw new Error(withReconciliation(workerFailureMessage("consolidator", exit), reconciled));
 		}
 
 		// Trust the consolidator: on clean exit it has folded (or discarded) everything we handed it.

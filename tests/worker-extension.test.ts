@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,6 +8,7 @@ import omWorker from "../agent/index.js";
 import { trackWorkerCost } from "../agent/cost.js";
 import { CONSOLIDATOR_SYSTEM } from "../agent/consolidator/prompt.js";
 import { OBSERVER_SYSTEM } from "../agent/observer/prompt.js";
+import { readJourney, listTopics } from "../src/memory/paths.js";
 import { readWorkerCost } from "../src/spawn/runs.js";
 
 /**
@@ -18,7 +19,10 @@ import { readWorkerCost } from "../src/spawn/runs.js";
  */
 
 type Handler = (event: unknown, ctx?: unknown) => unknown;
-type ToolDef = { name: string };
+type ToolDef = {
+	name: string;
+	execute?: (id: string, params: never) => Promise<{ content: { type: string; text: string }[]; details: unknown }>;
+};
 
 /** The env vars the worker extension reads; restored after every case. */
 const WORKER_ENV = ["OM_WORKER", "OM_RESULT_PATH", "OM_MEMORY_DIR", "OM_COST_PATH"] as const;
@@ -129,6 +133,90 @@ describe("worker extension role dispatch", () => {
 		omWorker(harness.pi);
 		expect(harness.handlers.size).toBe(0);
 		expect(harness.tools.size).toBe(0);
+	});
+});
+
+// Path-contract, tool layer (task bfbbffd2 AC 2): real end-to-end child runs need a live
+// model, so the normalization contract is pinned through the real role boot + registered
+// tools against a temp memory root instead. Both path FORMS the prose teaches must land at
+// the same root-level file the parent-side readers look at; escape rejection must survive
+// the normalization untouched.
+describe("consolidator tool path normalization (AC 2)", () => {
+	const roots: string[] = [];
+	let savedWorker: string | undefined;
+	let savedMemoryDir: string | undefined;
+
+	beforeEach(() => {
+		savedWorker = process.env.OM_WORKER;
+		savedMemoryDir = process.env.OM_MEMORY_DIR;
+	});
+
+	afterEach(() => {
+		if (savedWorker === undefined) delete process.env.OM_WORKER;
+		else process.env.OM_WORKER = savedWorker;
+		if (savedMemoryDir === undefined) delete process.env.OM_MEMORY_DIR;
+		else process.env.OM_MEMORY_DIR = savedMemoryDir;
+		for (const root of roots) rmSync(root, { recursive: true, force: true });
+		roots.length = 0;
+	});
+
+	function tempRoot(): string {
+		const root = mkdtempSync(join(tmpdir(), "om-pathnorm-"));
+		roots.push(root);
+		return root;
+	}
+
+	function bootConsolidator(memoryRoot: string): Map<string, ToolDef> {
+		const harness = makePi();
+		process.env.OM_WORKER = "consolidator";
+		process.env.OM_MEMORY_DIR = memoryRoot;
+		omWorker(harness.pi);
+		return harness.tools as unknown as Map<string, ToolDef>;
+	}
+
+	async function writeWith(tools: Map<string, ToolDef>, path: string, content: string): Promise<string> {
+		const write = tools.get("write");
+		if (!write?.execute) throw new Error("consolidator write tool not registered");
+		const result = await write.execute("t1", { path, content } as never);
+		return result.content[0].text;
+	}
+
+	it("lands .memory/JOURNEY.md and bare JOURNEY.md at the same root-level journey file", async () => {
+		const memoryRoot = join(tempRoot(), ".memory", "sess-1");
+		const tools = bootConsolidator(memoryRoot);
+
+		await writeWith(tools, ".memory/JOURNEY.md", "## 2026-05-02\nNested-path form.");
+		expect(readJourney(memoryRoot)).toContain("Nested-path form.");
+		expect(existsSync(join(memoryRoot, ".memory", "JOURNEY.md"))).toBe(false);
+
+		await writeWith(tools, "JOURNEY.md", "## 2026-05-02\nBare form.");
+		expect(readJourney(memoryRoot)).toContain("Bare form.");
+	});
+
+	it("lands .memory/<topic>.md and bare <topic>.md where listTopics sees them", async () => {
+		const memoryRoot = join(tempRoot(), ".memory", "sess-1");
+		const tools = bootConsolidator(memoryRoot);
+		const front = "---\nid: auth\ntitle: Auth\nsummary: a\nupdated: 2026-05-02\n---\nbody\n";
+
+		await writeWith(tools, ".memory/auth.md", front);
+		expect(listTopics(memoryRoot).map((t) => t.filename)).toContain("auth.md");
+		expect(existsSync(join(memoryRoot, ".memory", "auth.md"))).toBe(false);
+
+		await writeWith(tools, "auth.md", front);
+		expect(listTopics(memoryRoot).map((t) => t.filename)).toEqual(["auth.md"]);
+	});
+
+	it("still rejects escape attempts in both forms (normalization is not an escape hatch)", async () => {
+		const memoryRoot = join(tempRoot(), ".memory", "sess-1");
+		const tools = bootConsolidator(memoryRoot);
+
+		expect(await writeWith(tools, "../escape.md", "nope")).toMatch(/^Error: path escapes/);
+		expect(await writeWith(tools, ".memory/../escape.md", "nope")).toMatch(/^Error: path escapes/);
+		// Absolute out-of-scope path, built portably (win32 drive-letter and POSIX forms differ).
+		const outside = join(memoryRoot, "..", "outside.md");
+		expect(await writeWith(tools, outside, "nope")).toMatch(/^Error: path escapes/);
+		// And the generated-index guard keeps working on the prefixed form too.
+		expect(await writeWith(tools, ".memory/INDEX.md", "nope")).toMatch(/^Error:/);
 	});
 });
 

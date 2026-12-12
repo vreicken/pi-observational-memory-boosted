@@ -22,6 +22,7 @@ vi.mock("../src/spawn/runs.js", () => ({
 
 import { buildWorkerArgv, buildWorkerEnv, spawnWorker } from "../src/spawn/launch.js";
 import { readWorkerCost } from "../src/spawn/runs.js";
+import { readJourney } from "../src/memory/paths.js";
 import { evaluateConsolidatorTrigger, registerConsolidatorTrigger } from "../src/hooks/consolidator-trigger.js";
 import { OM_COST, OM_OBSERVATIONS_DROPPED } from "../src/ledger/index.js";
 import { Runtime } from "../src/runtime.js";
@@ -331,6 +332,57 @@ describe("consolidator trigger", () => {
 			await settleDispatch(harness);
 
 			expect(harness.appended).toHaveLength(1);
+		});
+
+		// Reconciliation backstop (task bfbbffd2 AC 3/AC 4): a child that resolved `.memory/…`
+		// one level too deep strands files the INDEX re-render and the parent readers could
+		// never see. Reconciliation runs BEFORE the re-render, so migrated topics appear.
+		it("reconciles a stranded nested .memory dir after a clean run and renders migrated topics into INDEX.md", async () => {
+			const harness = register(makeHarness({ branch: ledgerBranch([OLD_OBS, NEW_OBS]) }));
+			const nested = join(harness.memoryRoot, ".memory");
+			mkdirSync(nested, { recursive: true });
+			writeFileSync(
+				join(nested, "auth.md"),
+				"---\nid: auth\ntitle: Auth\nsummary: stranded topic\nupdated: 2026-05-02\n---\nbody\n",
+			);
+			writeFileSync(join(nested, "JOURNEY.md"), "## 2026-05-02\nstranded journey segment");
+			vi.mocked(spawnWorker).mockResolvedValue({ code: 0, signal: null, stderr: "" });
+
+			evaluateConsolidatorTrigger(harness.pi, harness.runtime, harness.ctx);
+			await settleDispatch(harness);
+
+			// The nested dir is gone; its files are root-level and parent-readable.
+			expect(existsSync(nested)).toBe(false);
+			expect(readJourney(harness.memoryRoot)).toContain("stranded journey segment");
+			// The INDEX re-render (which follows reconciliation) sees the migrated topic.
+			const index = readFileSync(join(harness.memoryRoot, "INDEX.md"), "utf-8");
+			expect(index).toContain("## Auth");
+			expect(index).toContain("stranded topic");
+			// Warned via the worker error channel.
+			expect(
+				harness.notifications.some((n) => n.level === "warning" && n.message.includes("reconciled nested .memory/ dir")),
+			).toBe(true);
+			// The clean-run bookkeeping is untouched by the backstop.
+			expect(harness.appended).toHaveLength(1);
+		});
+
+		it("reconciles a stranded nested .memory dir even when the run failed, and reports both facts", async () => {
+			const harness = register(makeHarness({ branch: ledgerBranch([OLD_OBS, NEW_OBS]) }));
+			const nested = join(harness.memoryRoot, ".memory");
+			mkdirSync(nested, { recursive: true });
+			writeFileSync(
+				join(nested, "auth.md"),
+				"---\nid: auth\ntitle: Auth\nsummary: stranded topic\nupdated: 2026-05-02\n---\nbody\n",
+			);
+			vi.mocked(spawnWorker).mockResolvedValue({ code: 3, signal: null, stderr: "model exploded" });
+
+			evaluateConsolidatorTrigger(harness.pi, harness.runtime, harness.ctx);
+			await settleDispatch(harness);
+
+			expect(existsSync(join(harness.memoryRoot, "auth.md"))).toBe(true);
+			expect(existsSync(nested)).toBe(false);
+			expect(harness.runtime.lastWorkerError).toContain("model exploded");
+			expect(harness.runtime.lastWorkerError).toContain("nested .memory/ dir reconciled");
 		});
 	});
 
