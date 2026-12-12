@@ -56,17 +56,6 @@ type TriggerCtx = {
 let runCounter = 0;
 
 /**
- * agent_end's trivial minimum (task 0f61db18 AC 5 — the concept is owner-approved, the
- * magnitude is an implementer constant): a finished-piece boundary dispatches the open tip's
- * uncovered delta once per run end only when the delta is non-trivial; near-empty deltas are
- * skipped (a spawn for a sliver of raw buys nothing — the residual waits and blocks nothing).
- * Deliberately NOT the tipDispatchFloor dial: agent_end is a piece boundary, not a mid-spin
- * salvage, and its economics differ (the forced-lane ban reasons about pressure; this is the
- * ordinary end-of-run moment).
- */
-export const AGENT_END_TIP_MIN_TOKENS = 2_000;
-
-/**
  * Record a finished worker's cost from pi's built-in metrics (best-effort, even on failure).
  * Appended as an om.cost ledger entry; summed across the whole session so it never rolls back.
  * The run's model tier, if the worker reported one, rides along on the record.
@@ -320,9 +309,14 @@ export const TIP_REDISPATCH_WARN_COUNT = 3;
  *     the consolidator is arithmetically forbidden to fire (the T4 gate) and nothing else is
  *     running. The incident's silent 17 minutes (23:10→23:27:39) had exactly this shape with
  *     zero signal in the session flow.
- * (b) REPEATED TIP RE-DISPATCH: the tip lanes re-dispatch a NON-SHRINKING open tail
- *     (TIP_REDISPATCH_WARN_COUNT consecutive times) — the storm's signature: a span being
- *     re-read without progress instead of draining into observations.
+ * (b) REPEATED TIP RE-DISPATCH: the tip lanes dispatch the SAME open-tail span
+ *     (fromId AND toId both unchanged) TIP_REDISPATCH_WARN_COUNT consecutive times — the
+ *     storm's signature: one span being re-read without progress instead of draining into
+ *     observations. Keyed on span IDENTITY, not serialized size: in a high-churn session a
+ *     forward-moved tail's delta can stay ~constant in size while the span advances (the
+ *     session-01a267b7 false positive), and a same-fromId grown tail resets too by the same
+ *     rule (deliberate — that shape is bounded by the in-flight overlay and chain
+ *     inheritance; the streak is not a coverage mechanism).
  */
 export function checkDrainStall(runtime: Runtime, ctx: TriggerCtx): void {
 	if (!ctx.hasUI || !ctx.ui) return;
@@ -348,21 +342,25 @@ export function checkDrainStall(runtime: Runtime, ctx: TriggerCtx): void {
 }
 
 /**
- * Signature (b)'s probe: record one tip-lane dispatch's serialized delta. A SHRINKING delta is
- * progress (the previous run's marker covered the tip) and resets the streak; a non-shrinking
- * one accumulates and trips the toast at the count, once per episode.
+ * Signature (b)'s probe: record one tip-lane dispatch decision's span. The streak counts
+ * consecutive decisions over the SAME DispatchRegion span (fromId AND toId both equal); ANY
+ * different span — a forward-moved tail whose next delta starts past a committed marker, or
+ * a grown tail — resets the streak to 1 and re-arms the toast. By construction: a successful
+ * run's marker covers the tail so the next delta starts PAST it (different fromId → reset);
+ * a failed run leaves the same region (pending is not coverage → increment).
  */
 function noteTipDispatch(runtime: Runtime, ctx: TriggerCtx, region: DispatchRegion): void {
-	if (runtime.lastTipDispatchTokens !== undefined && region.serializedTokens < runtime.lastTipDispatchTokens) {
-		runtime.tipDispatchRepeatCount = 0;
-		runtime.tipRedispatchNotified = false;
-	}
-	if (runtime.lastTipDispatchTokens !== undefined && region.serializedTokens >= runtime.lastTipDispatchTokens) {
+	const sameSpan =
+		runtime.lastTipDispatchSpan !== undefined &&
+		runtime.lastTipDispatchSpan.fromId === region.fromId &&
+		runtime.lastTipDispatchSpan.toId === region.toId;
+	if (sameSpan) {
 		runtime.tipDispatchRepeatCount += 1;
 	} else {
 		runtime.tipDispatchRepeatCount = 1;
+		runtime.tipRedispatchNotified = false;
 	}
-	runtime.lastTipDispatchTokens = region.serializedTokens;
+	runtime.lastTipDispatchSpan = { fromId: region.fromId, toId: region.toId };
 	if (runtime.tipDispatchRepeatCount >= TIP_REDISPATCH_WARN_COUNT && !runtime.tipRedispatchNotified && ctx.hasUI && ctx.ui) {
 		runtime.tipRedispatchNotified = true;
 		ctx.ui.notify(
@@ -394,10 +392,11 @@ export function tipDeltaRegion(branch: Entry[], inFlight?: readonly InFlightInte
 
 /**
  * MOMENT 1 — agent_end (task 0f61db18 AC 5): a finished-piece boundary. Dispatch the open
- * tip's uncovered delta ONCE per run end, subject only to the trivial minimum
- * (AGENT_END_TIP_MIN_TOKENS); near-empty deltas are skipped and the residual waits, blocking
- * nothing (positional semantics: uncovered material beyond the watermark rides verbatim and
- * never blocks a cut, so waiting is lossless). An in-flight tip run skips the moment (the
+ * tip's uncovered delta ONCE per run end, gated at the SAME tipDispatchFloorTokens minimum as
+ * the turn_end lanes — one rule for every tip lane (owner ruling 2026-12-12, superseding the
+ * deleted agent_end trivial-minimum carve-out): a sub-floor dispatch buys zero savings
+ * (observing removes nothing from ctx) and waiting is lossless under positional semantics
+ * (the residual rides verbatim and blocks no cut). An in-flight tip run skips the moment (the
  * residual waits for the next boundary; the in-flight run's commit covers its own region).
  * Aborted runs also fire agent_end — dispatching the finished delta on abort is harmless
  * (the entries are already appended).
@@ -414,7 +413,7 @@ export function dispatchTipDeltaOnAgentEnd(pi: ExtensionAPI, runtime: Runtime, c
 	if (rawTokensAfterIndex(branch, -1) < observeFloor) return;
 
 	const region = tipDeltaRegion(branch, runtime.inFlightIntervals());
-	if (!region || region.serializedTokens < AGENT_END_TIP_MIN_TOKENS) return;
+	if (!region || region.serializedTokens < runtime.config.tipDispatchFloorTokens) return;
 
 	noteTipDispatch(runtime, ctx, region);
 	if (ctx.hasUI) {
@@ -701,7 +700,7 @@ export function registerObserverTrigger(pi: ExtensionAPI, runtime: Runtime): voi
 	pi.on("turn_end", hunterHandler);
 	pi.on("agent_start", hunterHandler);
 	// The two-moment tip dispatch (task 0f61db18 AC 5): agent_end dispatches the open tip's
-	// uncovered delta once per run end (trivial minimum, in-flight skip); turn_end ALSO runs
+	// uncovered delta once per run end (tipDispatchFloor gate, in-flight skip); turn_end ALSO runs
 	// the tip lane after the hunter (a hunter dispatch registers in-flight synchronously
 	// before the tip lane reads the overlay, so the two never double-dispatch the tip).
 	pi.on("agent_end", (event: AgentEndEvent, ctx: TriggerCtx): void => {

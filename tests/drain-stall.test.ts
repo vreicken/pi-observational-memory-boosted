@@ -143,21 +143,21 @@ describe("AC 10 signature (a) — the drain-stall toast on the deterministic sta
 	});
 });
 
-describe("AC 10 signature (b) — the repeated-tip-dispatch toast", () => {
-	/** One unit whose serialized payload clears agent_end's trivial minimum, and whose runs FAIL. */
+describe("AC 10 signature (b) — the repeated-tip-dispatch toast (span-keyed streak)", () => {
+	/** Two units ≈ ~6k serialized — at/above the 5k tipDispatchFloor, and whose runs FAIL. */
 	function bigUnitBranch(): TestEntry[] {
-		return [rawMessage("u1", "y".repeat(12_000)), toolResultMessage("t1", "out")];
+		return [rawMessage("u1", "y".repeat(12_000)), toolResultMessage("t1", "out"), rawMessage("u2", "y".repeat(12_000)), toolResultMessage("t2", "out")];
 	}
 
-	it("toasts after three consecutive non-shrinking tip deltas; progress (a shrinking delta) resets the streak", async () => {
+	it("toasts after three consecutive dispatch decisions over the SAME span; a different span resets the streak", async () => {
 		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
 		const branch = bigUnitBranch();
 		const { runtime, ctx, pi, notifications } = makeCtx(branch);
 
-		// Three agent_end dispatches over the SAME span: the first two fail (a pending marker
-		// each), and the third's DECISION delta is still non-shrinking (the outcome is unknown
-		// at decision time) — the storm shape, toasted once. The third run succeeds and its
-		// marker covers the tail.
+		// Three agent_end dispatch decisions over the SAME span [u1..t2]: the first two fail (a
+		// pending marker each — pending is not coverage, so the region is unchanged) and the
+		// third's decision span is identical — the storm shape, toasted once. The third run
+		// succeeds and its marker covers the tail.
 		vi.mocked(spawnWorker)
 			.mockResolvedValueOnce({ code: 1, signal: null, stderr: "boom" })
 			.mockResolvedValueOnce({ code: 1, signal: null, stderr: "boom" })
@@ -180,16 +180,17 @@ describe("AC 10 signature (b) — the repeated-tip-dispatch toast", () => {
 		// the successful third run committed the recorded marker instead.
 		const pendings = branch.filter((entry) => (entry as { customType?: string }).customType === "om.observations.pending");
 		expect(pendings).toHaveLength(2);
-		// A fourth moment over a fresh tail whose delta SHRANK below the old ~3k tip delta but
-		// still clears the trivial minimum — progress resets the streak (and re-arms the toast).
-		branch.push(rawMessage("u2", "y".repeat(9_000)), toolResultMessage("t2", "out"));
+		// A fourth moment over a FRESH tail (different span: the marker covers [u1..t2], so the
+		// next delta starts past it) resets the streak to 1 and re-arms the toast.
+		branch.push(rawMessage("u3", "y".repeat(12_000)), toolResultMessage("t3", "out"), rawMessage("u4", "y".repeat(12_000)), toolResultMessage("t4", "out"));
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
 		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
 		await runtime.whenObserversIdle();
 		expect(notifications.filter((n) => n.message.includes("keeps re-dispatching"))).toHaveLength(1);
 		expect(runtime.tipDispatchRepeatCount).toBe(1);
 	});
 
-	it("a successful second run shrinks the delta below the floor — the streak never trips", async () => {
+	it("a successful second run covers the tail — no third same-span decision, the streak never trips", async () => {
 		const branch = bigUnitBranch();
 		const { runtime, ctx, pi, notifications } = makeCtx(branch);
 
@@ -202,10 +203,10 @@ describe("AC 10 signature (b) — the repeated-tip-dispatch toast", () => {
 
 		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never); // fails (count 1)
 		await runtime.whenObserversIdle();
-		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never); // decision delta non-shrinking (count 2)…
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never); // same span again (pending is not coverage — count 2)…
 		await runtime.whenObserversIdle();
 		// …the run SUCCEEDS and its marker covers the tail: no further delta exists, so there
-		// is no third dispatch decision and the toast never fires.
+		// is no third same-span decision and the toast never fires.
 		expect(notifications.filter((n) => n.message.includes("keeps re-dispatching"))).toHaveLength(0);
 		expect(runtime.tipDispatchRepeatCount).toBeLessThan(3);
 	});

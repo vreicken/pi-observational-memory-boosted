@@ -111,13 +111,14 @@ export class Runtime {
 	// The deterministic stall signatures, each toasting ONCE per episode and clearing when the
 	// condition clears: (a) the observation pool exceeds the consolidation threshold while the
 	// promotable (drainable) mass stays below it with the consolidator idle — a coverage hole
-	// is gating the drain arithmetically; (b) the tip lanes re-dispatch a NON-SHRINKING open
-	// tail — repeated re-reads of the same span (the storm's signature, incident 01a257d1).
+	// is gating the drain arithmetically; (b) the tip lanes re-dispatch the SAME open-tail
+	// span — repeated re-reads of one span (the storm's signature, incident 01a257d1); keyed
+	// on span identity, not serialized size, so a forward-moved tail resets the streak.
 
 	/** Signature (a): the drain-stall toast has fired for the current episode. */
 	drainStallNotified = false;
-	/** Signature (b): the serialized tip delta of the last tip-lane dispatch (progress probe). */
-	lastTipDispatchTokens: number | undefined;
+	/** Signature (b): the span (fromId/toId) of the last tip-lane dispatch decision (identity probe). */
+	lastTipDispatchSpan: { fromId: string; toId: string } | undefined;
 	/** Signature (b): consecutive tip-lane dispatches whose delta did NOT shrink. */
 	tipDispatchRepeatCount = 0;
 	/** Signature (b): the repeated-tip-dispatch toast has fired for the current episode. */
@@ -271,7 +272,7 @@ export class Runtime {
 		this.consolidatorController = undefined;
 		this.consolidatorInFlight = false;
 		this.drainStallNotified = false;
-		this.lastTipDispatchTokens = undefined;
+		this.lastTipDispatchSpan = undefined;
 		this.tipDispatchRepeatCount = 0;
 		this.tipRedispatchNotified = false;
 	}

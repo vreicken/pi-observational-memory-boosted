@@ -92,12 +92,14 @@ export interface Config {
 	 */
 	imminenceMarginPercent: number;
 	/**
-	 * Tip-dispatch floor (task 0f61db18 AC 5/AC 6): the NEVER-WAIVED minimum for both turn_end
-	 * tip lanes — the forced (gauge-threshold) lane and the optional freshness lane. The turn_end
-	 * tip lanes dispatch the open tip's uncovered delta only once its SERIALIZED estimate
-	 * (estimateStringTokens, the batch-sizing metric) reaches this floor; pressure overrides the
-	 * WAIT, never the MINIMUM (owner ruling 2026-12-09). agent_end's separate trivial minimum is
-	 * an implementer constant (AGENT_END_TIP_MIN_TOKENS), not a dial.
+	 * Tip-dispatch floor (task 0f61db18 AC 5/AC 6; owner ruling 2026-12-12): the NEVER-waived
+	 * minimum for ALL tip lanes — agent_end, the turn_end forced (gauge-threshold) lane, and
+	 * the optional freshness lane. Every tip lane dispatches the open tip's uncovered delta
+	 * only once its SERIALIZED estimate (estimateStringTokens, the batch-sizing metric)
+	 * reaches this floor; pressure overrides the WAIT, never the MINIMUM (owner rulings
+	 * 2026-12-09 and 2026-12-12: sub-floor dispatch banned with no carve-outs — observing
+	 * removes nothing from ctx, and waiting is lossless under positional semantics because
+	 * the residual rides verbatim and blocks no cut).
 	 */
 	tipDispatchFloorTokens: number;
 	/**

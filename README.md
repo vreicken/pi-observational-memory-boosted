@@ -131,7 +131,7 @@ Namespace `observational-memory` in `~/.pi/agent/settings.json` (global) or
     "compactAtContextTokens": 100000,    // tune per model
     "dispatchBatchTokens": 5000,         // dispatch-batch budget absolute; effective batch budget = min(this, dispatchBatchPercent% × window)
     "dispatchBatchPercent": 5,           // dispatch-batch budget also as a % OF THE MODEL WINDOW (sizes one batch's serialized payload)
-    "tipDispatchFloorTokens": 5000,      // the NEVER-waived minimum for both turn_end tip lanes (the open tail's uncovered delta dispatches only at/above this)
+    "tipDispatchFloorTokens": 5000,      // the NEVER-waived minimum for ALL tip lanes (agent_end + both turn_end lanes; the open tail's uncovered delta dispatches only at/above this)
     "tipDispatchFreshnessLane": false,   // freshness lane: turn_end dispatches the open tail at ≥ the floor with no gauge condition (default off — respect the spin; off = only the forced lane at the imminence line)
     "tailTokens": 20000,                 // verbatim tail absolute; effective tail = min(this, tailPercent% × window, compact limit)
     "tailPercent": 10,                   // verbatim tail also as a % OF THE MODEL WINDOW (10 keeps today's 20k tail at the 200k reference window)
