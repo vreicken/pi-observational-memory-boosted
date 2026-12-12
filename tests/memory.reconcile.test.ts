@@ -8,7 +8,18 @@
  * sessions 01a2658b and 01a22d7f), remove the nested dir, and never crash dispatch over a
  * backstop failure.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -130,6 +141,54 @@ describe("reconcileNestedMemoryDir", () => {
 		expect(existsSync(join(memoryRoot, ".hidden.md"))).toBe(false);
 		expect(existsSync(join(memoryRoot, ".runs"))).toBe(false);
 		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
+	it("drops non-markdown leftovers with the dir and reports them as discarded", () => {
+		// Only `*.md` is durable memory. An interrupted atomicWrite leaves `<file>.md.tmp-<pid>-<ms>`
+		// and a model may drop any other scratch file; both are reported (never silently deleted
+		// off the books) and never migrated.
+		writeNested("auth.md.tmp-1234-5678", "half-written temp file");
+		writeNested("notes.txt", "scratch");
+		writeNested("auth.md", `${TOPIC_FRONT}body`);
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		expect(summary.migrated).toEqual(["auth.md"]);
+		expect(summary.discarded.sort()).toEqual(["auth.md.tmp-1234-5678", "notes.txt"]);
+		expect(summary.errors).toEqual([]);
+		expect(existsSync(join(memoryRoot, "notes.txt"))).toBe(false);
+		expect(existsSync(join(memoryRoot, "auth.md.tmp-1234-5678"))).toBe(false);
+		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
+	it("never throws when the nested dir cannot be scanned, and leaves it for a retry", () => {
+		// The scan is the one step that aborts EVERYTHING (nothing migrates), so the backstop's
+		// promise — report, never crash dispatch — has to hold there too. An unreadable
+		// subdirectory is the portable way to make readdirSync throw; where the platform or a
+		// root user does not enforce the mode, the case cannot be provoked and is skipped.
+		writeNested("JOURNEY.md", "## 2026-05-01\nfine");
+		const locked = join(memoryRoot, ".memory", "locked");
+		mkdirSync(locked, { recursive: true });
+		writeFileSync(join(locked, "inner.md"), `${TOPIC_FRONT}unreachable`);
+		try {
+			chmodSync(locked, 0o000);
+			let unreadable = false;
+			try {
+				readdirSync(locked);
+			} catch {
+				unreadable = true;
+			}
+			if (!unreadable) return; // privileged filesystem: the branch is unreachable here
+
+			const summary = reconcileNestedMemoryDir(memoryRoot)!;
+			expect(summary.errors).toHaveLength(1);
+			expect(summary.errors[0]).toContain("scan failed");
+			// Nothing was migrated from a half-read tree, and the dir survives for the next run.
+			expect(summary.migrated).toEqual([]);
+			expect(existsSync(join(memoryRoot, ".memory"))).toBe(true);
+			expect(existsSync(join(memoryRoot, "JOURNEY.md"))).toBe(false);
+		} finally {
+			chmodSync(locked, 0o755);
+		}
 	});
 
 	it("leaves the nested dir in place for a retry when a migration fails, and reports it", () => {
