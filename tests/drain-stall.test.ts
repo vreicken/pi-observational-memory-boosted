@@ -211,6 +211,41 @@ describe("AC 10 signature (b) — the repeated-tip-dispatch toast (span-keyed st
 		expect(runtime.tipDispatchRepeatCount).toBeLessThan(3);
 	});
 
+	it("a GROWN tail (same fromId, new toId) also resets the streak — deliberate, not a coverage mechanism", async () => {
+		// The documented corollary of span identity (observer-trigger.ts noteTipDispatch / the
+		// checkDrainStall header): a failed run leaves the region [u1..t2] pending, and appending
+		// more entries extends it to [u1..t4] — SAME fromId, different toId. That is a different
+		// span, so the streak resets to 1 rather than climbing toward a false toast. Pinned so a
+		// future "fix" cannot restore the serialized-size heuristic that produced the
+		// session-01a267b7 false positive.
+		vi.mocked(spawnWorker).mockResolvedValue({ code: 1, signal: null, stderr: "boom" });
+		const branch = bigUnitBranch();
+		const { runtime, ctx, pi, notifications } = makeCtx(branch);
+
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never); // fails → pending [u1..t2]
+		await runtime.whenObserversIdle();
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never); // same span → count 2
+		await runtime.whenObserversIdle();
+		expect(runtime.tipDispatchRepeatCount).toBe(2);
+
+		// The tail grows past the pending marker: [u1..t4] — same fromId, new toId.
+		branch.push(
+			rawMessage("u3", "y".repeat(12_000)),
+			toolResultMessage("t3", "out"),
+			rawMessage("u4", "y".repeat(12_000)),
+			toolResultMessage("t4", "out"),
+		);
+		await dispatchTipDeltaOnAgentEnd(pi as never, runtime, ctx as never);
+		await runtime.whenObserversIdle();
+
+		// A dispatch HAPPENED (spawn called, ~6k ≥ floor) and it reset the streak — not a
+		// no-dispatch pass that would leave the count at 2.
+		expect(vi.mocked(spawnWorker).mock.calls.length).toBe(3);
+		expect(runtime.lastTipDispatchSpan).toEqual({ fromId: "u1", toId: "t4" });
+		expect(runtime.tipDispatchRepeatCount).toBe(1);
+		expect(notifications.filter((n) => n.message.includes("keeps re-dispatching"))).toHaveLength(0);
+	});
+
 	it("a successful run's marker removes the delta — no further dispatch decision, no toast", async () => {
 		const branch = bigUnitBranch();
 		const { runtime, ctx, pi, notifications } = makeCtx(branch);
