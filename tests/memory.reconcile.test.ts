@@ -180,6 +180,42 @@ describe("reconcileNestedMemoryDir", () => {
 		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
 	});
 
+	it("converges two nested copies of one file (top-level + doubled prefix) by mtime when the root has neither", () => {
+		// Both copies stranded INSIDE the nested dir: `<root>/.memory/auth.md` and
+		// `<root>/.memory/.memory/auth.md`, one durable file two levels down. The destination
+		// normalization collapses them onto one root path, so whichever copy is newer must win
+		// regardless of which the sorted scan reaches first — otherwise the doubled-prefix shape
+		// would silently decide the outcome by scan order instead of by mtime.
+		writeNested(".memory/auth.md", `${TOPIC_FRONT}doubled older body`);
+		writeNested("auth.md", `${TOPIC_FRONT}top-level newer body`);
+		setMtime(join(memoryRoot, ".memory", ".memory", "auth.md"), 1000);
+		setMtime(join(memoryRoot, ".memory", "auth.md"), 2000);
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		expect(readFileSync(join(memoryRoot, "auth.md"), "utf-8")).toContain("top-level newer body");
+		expect(readFileSync(join(memoryRoot, "auth.md"), "utf-8")).not.toContain("doubled older body");
+		expect(summary.migrated).toContain("auth.md");
+		expect(summary.errors).toEqual([]);
+		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
+	it("lets the doubled-prefix copy win when IT is the newer of two nested copies", () => {
+		// The mirror image of the case above: the copy the sorted scan reaches FIRST is the newer
+		// one, so it migrates before the top-level copy is even looked at. Content convergence is
+		// asserted; the summary lists are deliberately not (a name reachable through both shapes
+		// may be recorded once per copy that was examined — bookkeeping, no data effect).
+		writeNested(".memory/auth.md", `${TOPIC_FRONT}doubled newer body`);
+		writeNested("auth.md", `${TOPIC_FRONT}top-level older body`);
+		setMtime(join(memoryRoot, ".memory", ".memory", "auth.md"), 2000);
+		setMtime(join(memoryRoot, ".memory", "auth.md"), 1000);
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		expect(readFileSync(join(memoryRoot, "auth.md"), "utf-8")).toContain("doubled newer body");
+		expect(readFileSync(join(memoryRoot, "auth.md"), "utf-8")).not.toContain("top-level older body");
+		expect(summary.errors).toEqual([]);
+		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
 	it("discards a generated INDEX.md instead of migrating it (the parent re-renders it)", () => {
 		// Session 01a22d7f: a stale/empty nested INDEX.md must never win over the re-render.
 		writeNested("INDEX.md", "# Memory index (stale)");
