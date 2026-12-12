@@ -305,27 +305,6 @@ export function buildObservationsRecordedData(
 	return { observations, coversUpToId, ...(isNonEmptyString(coversFromId) ? { coversFromId } : {}) };
 }
 
-export function buildObservationsDroppedData(
-	observationTimestamps: string[],
-	coversUpToId: string,
-): ObservationsDroppedEntryData | undefined {
-	if (observationTimestamps.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
-	return { observationTimestamps, coversUpToId };
-}
-
-/**
- * Cliff record builder (T3): `{ coversUpToId, fromId }` anchored on `coversUpToId`; `fromId`
- * carries the declaring tip when one exists (fresh-frontier all-failed declarations have no
- * tip id — the field is simply omitted, and the span reads from the branch head).
- */
-export function buildObservationsCliffData(
-	coversUpToId: string,
-	fromId?: string,
-): ObservationsCliffEntryData | undefined {
-	if (!isNonEmptyString(coversUpToId)) return undefined;
-	return { coversUpToId, ...(isNonEmptyString(fromId) ? { fromId } : {}) };
-}
-
 export function buildObservationsPendingData(
 	coversUpToId: string,
 	outcome: PendingOutcome,

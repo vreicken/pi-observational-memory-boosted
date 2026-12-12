@@ -419,10 +419,11 @@ export function filterEvictableSpans(
 		// covering chunk's observation never folds (the fold includes only coverage strictly
 		// rootward of firstKeptEntryId, and firstKeptIndex ≤ blockerStartIndex always) and the
 		// omitted raw is gone: the span sits in NEITHER representation. So restate the snap's
-		// own rule here, reading the same `scanUnitFlags` walk (+ in-flight overlay) the snap
-		// reads (`blockerStartIndex` in the inputs): the snap never cuts at-or-past the oldest
-		// blocking unit, so eviction never deletes raw whose covering chunk sits at-or-tipward
-		// of that unit's start.
+		// own rule here, through the `blockerStartIndex` the flush wires into the inputs
+		// (derived from the coverage scan's oldest hole — the same source the snap derives its
+		// legal region from): the snap never cuts at-or-past the oldest blocking unit, so
+		// eviction never deletes raw whose covering chunk sits at-or-tipward of that unit's
+		// start.
 		//
 		// In-flight conservatism (documented on the guard): an in-flight blocker may commit
 		// during a compaction observer-wait and pull the snap's legal region deeper, so

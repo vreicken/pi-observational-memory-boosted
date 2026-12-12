@@ -196,7 +196,7 @@ export function dispatchTierFor(pending: ObservationsPendingEntryData | undefine
 }
 
 /*
- * The unit-end `observed` flag scan (scanUnitFlags) is RETIRED (task 0f61db18): it was exact
+ * The unit-end `observed` flag scan is RETIRED (task 0f61db18): it was exact
  * in the whole-unit-dispatch era and incoherent once tip lanes create interior markers — the
  * dual-determinism artifact the owner ruled out (2026-12-11). Every coverage consumer routes
  * through `scanCoverage` (coverage-scan.ts) instead; the partition stays a pure, kind-derived

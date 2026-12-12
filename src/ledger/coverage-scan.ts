@@ -205,7 +205,6 @@ export function scanCoverage(branch: Entry[], opts: { inFlight?: readonly InFlig
 			pi++;
 			continue;
 		}
-		break;
 	}
 	if (tipOrd > frontier) holes.push({ fromOrd: frontier + 1, toOrd: tipOrd });
 
@@ -244,26 +243,6 @@ export function scanCoverage(branch: Entry[], opts: { inFlight?: readonly InFlig
 		endOrdByCoversId,
 		unitStartOrdByEndId,
 	};
-}
-
-/** Source ordinal → branch index. */
-export function branchIndexAt(scan: CoverageScan, ord: number): number | undefined {
-	return scan.sourceIndexes[ord];
-}
-
-/** The source entry ids covering one interval — `[fromId, toId]`. */
-export function intervalIds(scan: CoverageScan, interval: CoverageInterval): { fromId: string; toId: string } {
-	return { fromId: scan.sourceIds[interval.fromOrd], toId: scan.sourceIds[interval.toOrd] };
-}
-
-/** Branch indexes of an interval's endpoints. */
-export function intervalIndexes(scan: CoverageScan, interval: CoverageInterval): { fromIndex: number; toIndex: number } {
-	return { fromIndex: scan.sourceIndexes[interval.fromOrd], toIndex: scan.sourceIndexes[interval.toOrd] };
-}
-
-/** A gap interval's id pair — the region a manual retry re-observes. */
-export function gapIds(scan: CoverageScan, gap: CoverageGap): { fromId: string; toId: string } {
-	return { fromId: scan.sourceIds[gap.fromOrd], toId: scan.sourceIds[gap.toOrd] };
 }
 
 /**
