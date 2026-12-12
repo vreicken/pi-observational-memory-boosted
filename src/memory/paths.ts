@@ -78,8 +78,14 @@ export function atomicWrite(path: string, content: string): void {
  * Backslashes are normalized on all platforms: the only producer of `\` separators here is
  * a model quoting a win32 path, and a literal `.memory\x.md` POSIX filename is not a shape
  * anything in this repo writes.
+ *
+ * Also exported for the post-run reconciler (src/memory/reconcile.ts): a relative path
+ * collected from inside the stranded nested dir gets the SAME leading-`.memory/`-strip
+ * before it becomes a root-level destination, so the doubled shape
+ * `<root>/.memory/.memory/x.md` converges to root `x.md` instead of recreating the nested
+ * dir the reconciler exists to remove.
  */
-function normalizeMemoryRequest(requestedPath: string): string {
+export function normalizeMemoryPath(requestedPath: string): string {
 	let p = requestedPath.replace(/\\/g, "/");
 	let prev: string;
 	do {
@@ -96,13 +102,13 @@ function normalizeMemoryRequest(requestedPath: string): string {
  * Resolve a (possibly relative) path against the session memory sandbox root and confirm it
  * stays inside. Returns the absolute path, or undefined if it escapes the sandbox. A leading
  * `.memory/` segment (and `./`, win32 `\`) is normalized away first (see
- * normalizeMemoryRequest), so prose-style `.memory/JOURNEY.md` requests land at the root.
+ * normalizeMemoryPath), so prose-style `.memory/JOURNEY.md` requests land at the root.
  * The consolidator's scoped tools use this to reject any path outside the sandbox
  * (design risk 6).
  */
 export function resolveWithinMemory(root: string, requestedPath: string): string | undefined {
 	const base = resolve(root);
-	const abs = resolve(base, normalizeMemoryRequest(requestedPath));
+	const abs = resolve(base, normalizeMemoryPath(requestedPath));
 	const rel = relative(base, abs);
 	if (rel === "" || rel === ".") return abs; // the session memory root itself
 	if (rel.startsWith("..") || resolve(base, rel) !== abs) return undefined;

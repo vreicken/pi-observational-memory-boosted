@@ -10,34 +10,53 @@
  * parent calls `reconcileNestedMemoryDir`: every durable `*.md` under the nested dir (except
  * the generated INDEX.md, which the parent re-renders) migrates into the memory root,
  * root-vs-nested duplicates converge deterministically (newer mtime wins, ties keep the root
- * copy), and the nested dir is removed once nothing in it failed to migrate. Dotfiles and
- * `.runs/` (transient IPC) are ignored. Per-file failures are swallowed and reported in the
+ * copy), and the nested dir is removed once nothing in it failed to migrate. The contract is
+ * to never delete what was not scanned and accounted: dot FILES (atomic-write leftovers,
+ * hidden scratch) and `.runs/` (transient IPC) are the only policy-excluded drops — any
+ * OTHER dot-named directory under the nested dir is scanned, so a `.md` hidden inside one
+ * (the doubled-prefix shape the old resolver produced: `<root>/.memory/.memory/x.md`) is
+ * migrated or reported, never destroyed silently. Collected relative paths are normalized
+ * (leading `.memory/` segments stripped — the same rule as the shared resolver) before they
+ * become root-level destinations. Per-file failures are swallowed and reported in the
  * summary — the caller warns via the worker error channel and re-runs happen on the next
  * consolidator run; dispatch must never crash over a backstop.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { atomicWrite, INDEX_FILENAME } from "./paths.js";
+import { atomicWrite, INDEX_FILENAME, normalizeMemoryPath } from "./paths.js";
 
 export type NestedMemoryReconciliation = {
-	/** Relative paths moved from the nested dir into the memory root (new copy won or root had none). */
+	/**
+	 * Root-level paths (normalized, deduped, sorted) that now exist in the memory root because
+	 * a nested copy won (or the root had none).
+	 */
 	migrated: string[];
 	/**
-	 * Relative paths dropped from the nested dir without migrating: the root copy was
-	 * equal-or-newer, or the file is generated (INDEX.md) / not durable (no `.md` extension).
+	 * Root-level paths (normalized, deduped, sorted) dropped from the nested dir without
+	 * migrating: the root copy was equal-or-newer, or the file is generated (INDEX.md) / not
+	 * durable (no `.md` extension).
 	 */
 	discarded: string[];
 	/** Per-file failure messages. Non-empty means the nested dir was left in place for a retry. */
 	errors: string[];
 };
 
-/** Collect every non-dot entry under `dir`, recursively, as paths relative to `dir`. */
+/**
+ * Collect the files under `dir` recursively, as paths relative to `dir`. Dot-named FILES are
+ * skipped (temp leftovers — dropped with the dir, sanctioned by the AC's "except dotfiles"),
+ * and `.runs/` is skipped outright (transient worker IPC, never durable). Any OTHER dot-named
+ * directory IS scanned: the doubled-prefix shape hides durable `*.md` under a dot-named dir,
+ * and this helper's contract is never to delete what was not scanned and accounted (QA
+ * finding, task bfbbffd2 repair cycle).
+ */
 function collectRelative(dir: string, relBase: string, out: string[]): void {
 	for (const name of readdirSync(dir)) {
-		if (name.startsWith(".")) continue; // .runs and temp files — transient, never migrated
+		if (name === ".runs") continue; // transient IPC, dropped with the dir
 		const full = join(dir, name);
 		const rel = relBase === "" ? name : `${relBase}/${name}`;
-		if (statSync(full).isDirectory()) collectRelative(full, rel, out);
+		const isDir = statSync(full).isDirectory();
+		if (name.startsWith(".") && !isDir) continue; // dot FILES: temp leftovers, not durable
+		if (isDir) collectRelative(full, rel, out);
 		else out.push(rel);
 	}
 }
@@ -55,6 +74,10 @@ export function reconcileNestedMemoryDir(memoryRoot: string): NestedMemoryReconc
 	if (!statSync(nested).isDirectory()) return undefined; // a file named .memory is not the bug shape
 
 	const summary: NestedMemoryReconciliation = { migrated: [], discarded: [], errors: [] };
+	// Sets: two nested copies can converge onto one root-level name (top-level + doubled-prefix
+	// shape), and the summary must account each name exactly once.
+	const migrated = new Set<string>();
+	const discarded = new Set<string>();
 	const relativePaths: string[] = [];
 	try {
 		collectRelative(nested, "", relativePaths);
@@ -63,26 +86,32 @@ export function reconcileNestedMemoryDir(memoryRoot: string): NestedMemoryReconc
 		return summary;
 	}
 
-	for (const rel of relativePaths) {
+	// Sorted so a name that appears both top-level and under the doubled shape converges in a
+	// deterministic order.
+	for (const rel of relativePaths.toSorted()) {
 		const nestedPath = join(nested, rel);
-		const rootPath = join(memoryRoot, rel);
+		// The destination gets the SAME leading-`.memory/`-strip the shared resolver applies to a
+		// request — otherwise migrating the doubled shape would recreate the nested dir this
+		// helper exists to remove.
+		const destRel = normalizeMemoryPath(rel);
+		const rootPath = join(memoryRoot, destRel);
 		try {
-			if (rel === INDEX_FILENAME) {
+			if (destRel === INDEX_FILENAME) {
 				// Generated; the parent re-renders it from the (now root-visible) topics. Discard.
 				rmSync(nestedPath);
-				summary.discarded.push(rel);
+				discarded.add(destRel);
 				continue;
 			}
-			if (!rel.endsWith(".md")) {
+			if (!destRel.endsWith(".md")) {
 				// Not durable memory (e.g. a leftover atomic-write temp file). Dropped with the dir.
 				rmSync(nestedPath);
-				summary.discarded.push(rel);
+				discarded.add(destRel);
 				continue;
 			}
 			if (!existsSync(rootPath)) {
 				mkdirSync(dirname(rootPath), { recursive: true });
 				renameSync(nestedPath, rootPath); // atomic move — the only copy, keep it whole
-				summary.migrated.push(rel);
+				migrated.add(destRel);
 				continue;
 			}
 			// Duplicate at both levels: converge deterministically — newer mtime wins, ties keep
@@ -93,15 +122,19 @@ export function reconcileNestedMemoryDir(memoryRoot: string): NestedMemoryReconc
 			if (nestedMtime > rootMtime) {
 				atomicWrite(rootPath, readFileSync(nestedPath, "utf-8"));
 				rmSync(nestedPath);
-				summary.migrated.push(rel);
+				migrated.add(destRel);
 			} else {
 				rmSync(nestedPath);
-				summary.discarded.push(rel);
+				discarded.add(destRel);
 			}
 		} catch (error) {
+			// The ORIGINAL rel, not the normalized one: it locates the stranded source file.
 			summary.errors.push(`${rel}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
+
+	summary.migrated = [...migrated].toSorted();
+	summary.discarded = [...discarded].toSorted();
 
 	if (summary.errors.length === 0) {
 		try {

@@ -119,6 +119,67 @@ describe("reconcileNestedMemoryDir", () => {
 		expect(readFileSync(join(memoryRoot, "auth.md"), "utf-8")).toContain("root body");
 	});
 
+	// Repair-cycle regression (QA finding, bfbbffd2): the blanket rmSync must never destroy a
+	// file the scan did not visit. The doubled-prefix shape hides durable .md under a
+	// dot-named DIRECTORY inside the nested dir — scanned, not skipped.
+	it("scans into dot-named directories: a doubled-prefix .md migrates, nothing is unreported", () => {
+		// The exact probe shape QA used to prove the silent delete.
+		writeNested(".memory/only-copy.md", "PREMIUM CONTENT");
+		writeNested("auth.md", `${TOPIC_FRONT}body`);
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		// Accounted for in exactly one list, by name.
+		expect(summary.migrated).toEqual(["auth.md", "only-copy.md"]);
+		expect(summary.discarded).toEqual([]);
+		expect(summary.errors).toEqual([]);
+		expect(readFileSync(join(memoryRoot, "only-copy.md"), "utf-8")).toBe("PREMIUM CONTENT");
+		expect(readFileSync(join(memoryRoot, "auth.md"), "utf-8")).toContain("body");
+		// The nested dir is gone — INCLUDING the doubled copy of it (stripped by the
+		// destination normalization; migrating the shape must not recreate the dir).
+		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
+	it("normalizes a doubled-prefix .md to its root-level destination (no recreated nesting)", () => {
+		writeNested(".memory/.memory/auth.md", `${TOPIC_FRONT}doubled body`);
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		expect(summary.migrated).toEqual(["auth.md"]);
+		expect(existsSync(join(memoryRoot, "auth.md"))).toBe(true);
+		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
+	it("reports a non-.md leftover under a dot-named directory in discarded, then removes the dir", () => {
+		writeNested(".memory/notes.txt", "scratch");
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		expect(summary.migrated).toEqual([]);
+		expect(summary.discarded).toEqual(["notes.txt"]);
+		expect(summary.errors).toEqual([]);
+		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
+	it("discards a doubled-prefix INDEX.md as generated and does not render it at the root", () => {
+		writeNested(".memory/INDEX.md", "# stale generated copy");
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		expect(summary.discarded).toEqual(["INDEX.md"]);
+		expect(summary.migrated).toEqual([]);
+		expect(existsSync(join(memoryRoot, "INDEX.md"))).toBe(false);
+	});
+
+	it("accounts a doubled-prefix copy exactly once when it converges with a newer root copy", () => {
+		writeNested(".memory/auth.md", `${TOPIC_FRONT}older doubled body`);
+		writeRoot("auth.md", `${TOPIC_FRONT}newer root body`);
+		setMtime(join(memoryRoot, ".memory", ".memory", "auth.md"), 1000);
+		setMtime(join(memoryRoot, "auth.md"), 2000);
+
+		const summary = reconcileNestedMemoryDir(memoryRoot)!;
+		expect(summary.migrated).toEqual([]);
+		expect(summary.discarded).toEqual(["auth.md"]);
+		expect(readFileSync(join(memoryRoot, "auth.md"), "utf-8")).toContain("newer root body");
+		expect(existsSync(join(memoryRoot, ".memory"))).toBe(false);
+	});
+
 	it("discards a generated INDEX.md instead of migrating it (the parent re-renders it)", () => {
 		// Session 01a22d7f: a stale/empty nested INDEX.md must never win over the re-render.
 		writeNested("INDEX.md", "# Memory index (stale)");
