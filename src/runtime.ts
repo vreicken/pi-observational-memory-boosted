@@ -119,7 +119,7 @@ export class Runtime {
 	drainStallNotified = false;
 	/** Signature (b): the span (fromId/toId) of the last tip-lane dispatch decision (identity probe). */
 	lastTipDispatchSpan: { fromId: string; toId: string } | undefined;
-	/** Signature (b): consecutive tip-lane dispatches whose delta did NOT shrink. */
+	/** Signature (b): consecutive tip-lane dispatch decisions over the SAME span. */
 	tipDispatchRepeatCount = 0;
 	/** Signature (b): the repeated-tip-dispatch toast has fired for the current episode. */
 	tipRedispatchNotified = false;

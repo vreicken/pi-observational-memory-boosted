@@ -297,7 +297,7 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 
 // ── The two-moment tip dispatch (task 0f61db18 AC 5/AC 6) ─────────────────────────────
 
-/** Signature (b) trips at this many consecutive non-shrinking tip deltas (AC 10). */
+/** Signature (b) trips at this many consecutive dispatch decisions over the SAME tip span (AC 10). */
 export const TIP_REDISPATCH_WARN_COUNT = 3;
 
 /**
