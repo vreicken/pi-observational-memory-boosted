@@ -73,15 +73,8 @@ export type CoverageScan = {
 	overlay: CoverageInterval[];
 	/** `holes` minus `overlay` — the hunter's dispatch targets, oldest-first. */
 	dispatchable: CoverageInterval[];
-	/**
-	 * Valid marker interval by MARKER ENTRY id (unique per entry; several markers may share a
-	 * coversUpToId). Legacy/degenerate markers that contribute no coverage are absent.
-	 */
-	intervalByMarkerEntryId: Map<string, CoverageInterval>;
 	/** Coverage end ordinal by `coversUpToId` — any valid marker at that id wins. */
 	endOrdByCoversId: Map<string, number>;
-	/** Source ordinal of a canonical unit's first source entry, by the unit's END id (the legacy fallback's span source). */
-	unitStartOrdByEndId: Map<string, number>;
 };
 
 export type InFlightInterval = {
@@ -133,10 +126,7 @@ export function scanCoverage(branch: Entry[], opts: { inFlight?: readonly InFlig
 	// Raw marker intervals (AC 3): explicit coversFromId → that interval; absent → the uniform
 	// legacy fallback (unit-end rule); unresolvable/degenerate shapes contribute nothing.
 	const markerIntervals: CoverageInterval[] = [];
-	const intervalByMarkerEntryId = new Map<string, CoverageInterval>();
 	const endOrdByCoversId = new Map<string, number>();
-	const unitStartOrdByEndId = new Map<string, number>();
-	for (const [endId, span] of unitByEndId) unitStartOrdByEndId.set(endId, span.fromOrd);
 	for (const entry of branch) {
 		if (!isObservationsRecordedEntry(entry)) continue;
 		const toOrd = ordinals.get(entry.data.coversUpToId);
@@ -151,7 +141,6 @@ export function scanCoverage(branch: Entry[], opts: { inFlight?: readonly InFlig
 		// Fail-closed: a start past its end (or an unresolvable start) claims nothing.
 		if (fromOrd === undefined || fromOrd > toOrd) continue;
 		markerIntervals.push({ fromOrd, toOrd });
-		intervalByMarkerEntryId.set(entry.id, { fromOrd, toOrd });
 		endOrdByCoversId.set(entry.data.coversUpToId, toOrd);
 	}
 	markerIntervals.sort((a, b) => a.fromOrd - b.fromOrd || a.toOrd - b.toOrd);
@@ -239,9 +228,7 @@ export function scanCoverage(branch: Entry[], opts: { inFlight?: readonly InFlig
 		tipOrd,
 		overlay,
 		dispatchable,
-		intervalByMarkerEntryId,
 		endOrdByCoversId,
-		unitStartOrdByEndId,
 	};
 }
 

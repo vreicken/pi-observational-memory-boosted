@@ -122,11 +122,6 @@ export function partitionBranch(branch: Entry[]): CanonicalUnit[] {
 	return units;
 }
 
-/** The unit whose entry range contains branch `index`, or undefined. */
-export function unitContainingIndex(units: readonly CanonicalUnit[], index: number): CanonicalUnit | undefined {
-	return units.find((unit) => unit.startIndex <= index && index <= unit.endIndex);
-}
-
 /**
  * The latest pending marker (branch order) whose `coversUpToId` sits inside the source-id
  * span `[fromId, toId]` — the chain a dispatch of that region INHERITS (task 0f61db18 AC 8:
