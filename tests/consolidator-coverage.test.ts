@@ -439,6 +439,32 @@ describe("consolidator unit-scan conditioning (T4 re-based)", () => {
 		expect(notes[3].line).toContain("between 2026-05-02T10:04:00.000Z and 2026-05-02T10:06:00.000Z");
 	});
 
+	it("case 4g — a boundary-second observation id ('…:00Z') post-dates the window at the same second (the accepted 'Z' > '.' edge)", () => {
+		// Production id shapes (src/ids.ts): observation ids are "…:00Z" / "…:00.NNZ", while
+		// branch-entry timestamps are toISOString "…:00.000Z". 'Z' (90) sorts after '.' (46), so
+		// an id for the SAME second as the window end compares GREATER and is read as
+		// post-dating the window. Accepted within-second imprecision (VR decision 2026-11-13,
+		// option b) — parsing the ids instead would be a behaviour change.
+		const branch = unitBranch(8, { 7: [obs("2026-05-02T10:07:01Z", "post-gap a")] }, [
+			{ unit: 6, primary: 2, fallback: 3 },
+		]);
+
+		// Same second as the window end (raw-6 = 10:06:00.000Z): the note rides, anchored at the
+		// batch head because the batch starts inside the discontinuity.
+		const boundary = consolidatedBatchCoverageNotes(branch, [obs("2026-05-02T10:06:00Z", "boundary second")]);
+		expect(boundary).toHaveLength(1);
+		expect(boundary[0].anchor).toBeUndefined();
+
+		// The disambiguated shape rides the same edge.
+		const disambiguated = consolidatedBatchCoverageNotes(branch, [
+			obs("2026-05-02T10:06:00.01Z", "disambiguated"),
+		]);
+		expect(disambiguated).toHaveLength(1);
+
+		// One second earlier is unambiguously before the window: no note.
+		expect(consolidatedBatchCoverageNotes(branch, [obs("2026-05-02T10:05:59Z", "before")])).toEqual([]);
+	});
+
 	it("case 5 — attribution is first-valid-record-wins: a later marker under the gate never re-attributes", () => {
 		// Synthetic out-of-order shape (legal entries): true origin gated, later duplicate
 		// observed. The sharp pin — an attempt-duplicate must NOT rescue the observation out of
