@@ -90,8 +90,15 @@ export type ConsolidatorBatchNote = {
  * its own. A batch sitting entirely AFTER the window still gets the note, anchored at the
  * head of the batch (span-edge attachment).
  *
- * Timestamps compare lexicographically — both sides share the session clock shape
- * ("YYYY-MM-DDTHH:MM:SS[.NN]"). Superseded (re-observed) windows never appear here: the scan
+ * Timestamps compare lexicographically — both sides are UTC (the local-vs-UTC frame split is
+ * gone since the id swap), but their shapes differ: observation ids are
+ * "YYYY-MM-DDTHH:MM:SSZ" (".NN" disambiguator before the Z: "…SS.NNZ"), branch-entry
+ * timestamps are "YYYY-MM-DDTHH:MM:SS.sssZ" (toISOString). Because 'Z' > '.', an observation
+ * id for the boundary second ("…:00Z") compares GREATER than a branch-entry timestamp in that
+ * same second ("…:00.123Z"), so such an observation is treated as post-dating the window
+ * (timestamp > toTs). Same within-second imprecision class accepted by VR decision 2026-11-13
+ * (option b); parsing the ids instead would be a behaviour change and is not part of that
+ * decision. Superseded (re-observed) windows never appear here: the scan
  * only derives gaps where the terminal chain's end is still uncovered (a re-observed region
  * resolves the gap positionally), and unresolvedCliffs' recordedCovers supersession derives
  * cliff notes out the same way.
