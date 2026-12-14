@@ -737,7 +737,11 @@ describe("consumer wiring — displays and /om:consolidate (T4 scope)", () => {
 		expect(spawnWorker).not.toHaveBeenCalled();
 		const message = notifications[0].message;
 		expect(message).toContain("nothing to consolidate");
-		expect(message).toContain("unresolved coverage hole");
+		// AC 10 pins the drain PATH, not only the hole phrase: automatic dispatch is named first
+		// (a retry is manual, a cliff is grandfathered-only — neither is the primary path).
+		expect(message).toContain(
+			"sits behind an unresolved coverage hole and drains when the region is covered — automatic dispatch, retry, or cliff",
+		);
 	});
 
 	it("/om:consolidate drains the promotable overflow when the scan allows it", async () => {

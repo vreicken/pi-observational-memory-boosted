@@ -349,9 +349,9 @@ describe("splitCoverageRegions — the tail/interior display classification (tas
 		// in flight has committed nothing, so the region is still genuinely unobserved.
 		expect(split.tail).toEqual({ fromOrd: 2, toOrd: 5 });
 		expect(split.interior).toEqual([]);
-		// A dispatchable-based test would have said "no tail" — that conflation is the defect.
-		const lastDispatchable = scan.dispatchable[scan.dispatchable.length - 1];
-		expect(lastDispatchable?.toOrd === scan.tipOrd).toBe(false);
+		// A dispatchable-based tail test (a dispatchable region touching the tip — the
+		// `tipDeltaRegion` shape) finds nothing here: that conflation is the defect.
+		expect(scan.dispatchable.findLast((d) => d.toOrd === scan.tipOrd)).toBeUndefined();
 	});
 
 	it("an interior hole FULLY claimed by the in-flight overlay still classifies as interior", () => {
