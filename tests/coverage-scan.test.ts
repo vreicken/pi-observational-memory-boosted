@@ -4,6 +4,7 @@ import {
 	isLegalCutPosition,
 	partitionBranch,
 	scanCoverage,
+	splitCoverageRegions,
 	type CoverageInterval,
 } from "../src/ledger/index.js";
 import {
@@ -280,5 +281,89 @@ describe("scanCoverage — partition framing stays intact (6090069b canonicality
 		expect(units.map((u) => u.endId)).toEqual(["1", "2", "3"]);
 		const scan = scanCoverage(branch);
 		expect(scan.sourceIds[scan.tipOrd]).toBe("3");
+	});
+});
+
+describe("splitCoverageRegions — the tail/interior display classification (task 74c136eb)", () => {
+	/**
+	 * Branch with a legacy marker covering `coveredUnit` (its canonical unit span), so the
+	 * remaining units tile into holes: unit 1 = ordinals 0–1, unit 2 = 2–3, unit 3 = 4–5.
+	 */
+	function branchWithCoveredUnit(unit: 1 | 2 | 3): TestEntry[] {
+		const branch = unitBranch(3);
+		branch.push(observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: String(unit) }));
+		return branch;
+	}
+
+	it("a lone hole touching the tip classifies as the tail (no interior)", () => {
+		// Unit 1 covered → the only hole is units 2–3, touching the tip.
+		const scan = scanCoverage(branchWithCoveredUnit(1));
+		expect(scan.holes).toEqual([{ fromOrd: 2, toOrd: 5 }]);
+		const split = splitCoverageRegions(scan.holes, scan.tipOrd);
+		expect(split.tail).toEqual({ fromOrd: 2, toOrd: 5 });
+		expect(split.interior).toEqual([]);
+	});
+
+	it("holes wholly before covered material classify as interior (tip covered)", () => {
+		// Units 2–3 covered → the only hole is unit 1, and the tip is COVERED.
+		const scan = scanCoverage(branchWithCoveredUnit(2).concat(
+			[observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "3" })],
+		));
+		expect(scan.holes).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+		const split = splitCoverageRegions(scan.holes, scan.tipOrd);
+		expect(split.tail).toBeUndefined();
+		expect(split.interior).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+	});
+
+	it("interior + tail split apart; interior stays ascending and before the tail", () => {
+		// Unit 2 covered → hole A = unit 1 (interior), hole B = unit 3 (tail).
+		const scan = scanCoverage(branchWithCoveredUnit(2));
+		expect(scan.holes).toEqual([
+			{ fromOrd: 0, toOrd: 1 },
+			{ fromOrd: 4, toOrd: 5 },
+		]);
+		const split = splitCoverageRegions(scan.holes, scan.tipOrd);
+		expect(split.tail).toEqual({ fromOrd: 4, toOrd: 5 });
+		expect(split.interior).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+		expect(split.interior.every((h) => h.toOrd < (split.tail?.fromOrd ?? Infinity))).toBe(true);
+	});
+
+	it("no holes yields neither", () => {
+		expect(splitCoverageRegions([], 5)).toEqual({ tail: undefined, interior: [] });
+		const fullyCovered = unitBranch(2).concat([
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "1" }),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "2" }),
+		]);
+		const scan = scanCoverage(fullyCovered);
+		expect(scan.holes).toEqual([]);
+		expect(splitCoverageRegions(scan.holes, scan.tipOrd)).toEqual({ tail: undefined, interior: [] });
+	});
+
+	it("a tail hole FULLY claimed by the in-flight overlay still classifies as tail (reads holes, not dispatchable)", () => {
+		// The overlay claims the tail (units 2–3): dispatchable loses it, holes keep it.
+		const scan = scanCoverage(branchWithCoveredUnit(1), { inFlight: [{ fromId: "u-2", toId: "3" }] });
+		expect(scan.dispatchable).toEqual([]);
+		expect(scan.holes).toEqual([{ fromOrd: 2, toOrd: 5 }]);
+		const split = splitCoverageRegions(scan.holes, scan.tipOrd);
+		// The classification has no overlay parameter and takes no dispatchable input: a run
+		// in flight has committed nothing, so the region is still genuinely unobserved.
+		expect(split.tail).toEqual({ fromOrd: 2, toOrd: 5 });
+		expect(split.interior).toEqual([]);
+		// A dispatchable-based test would have said "no tail" — that conflation is the defect.
+		const lastDispatchable = scan.dispatchable[scan.dispatchable.length - 1];
+		expect(lastDispatchable?.toOrd === scan.tipOrd).toBe(false);
+	});
+
+	it("an interior hole FULLY claimed by the in-flight overlay still classifies as interior", () => {
+		// The overlay claims unit 1 (the interior hole): dispatchable keeps only the tail.
+		const scan = scanCoverage(branchWithCoveredUnit(2), { inFlight: [{ fromId: "u-1", toId: "1" }] });
+		expect(scan.dispatchable).toEqual([{ fromOrd: 4, toOrd: 5 }]);
+		expect(scan.holes).toEqual([
+			{ fromOrd: 0, toOrd: 1 },
+			{ fromOrd: 4, toOrd: 5 },
+		]);
+		const split = splitCoverageRegions(scan.holes, scan.tipOrd);
+		expect(split.interior).toEqual([{ fromOrd: 0, toOrd: 1 }]);
+		expect(split.tail).toEqual({ fromOrd: 4, toOrd: 5 });
 	});
 });

@@ -3,7 +3,9 @@ import {
 	foldLedger,
 	poolTokens,
 	promotableObservations,
+	scanCoverage,
 	selectPromotionOverflow,
+	splitCoverageRegions,
 	type Entry,
 } from "../ledger/index.js";
 import type { Runtime } from "../runtime.js";
@@ -40,9 +42,25 @@ export function registerConsolidateCommand(pi: ExtensionAPI, runtime: Runtime): 
 					// behavior under the strict-prefix rule (owner ruling 2026-11-11), never a
 					// condition to work around here.
 					const holeGated = rawPool > promotable.tokens;
-					const gatedNote = holeGated
-						? `; ${(rawPool - promotable.tokens).toLocaleString()} tok of the raw buffer sits behind an unresolved coverage hole and drains at the next retry or cliff`
-						: "";
+					// Same split as /om:status's pool line (task 74c136eb): the gate is the FIRST hole,
+					// interior iff any interior hole exists (holes are disjoint ascending — the interior
+					// ones precede the tail). No-hole-at-all (legacy/grandfathered markers that contribute
+					// no coverage) never drains through the coverage gate — the note says so instead of
+					// promising a drain. The drain-path fix names AUTOMATIC DISPATCH first: a retry is
+					// manual and a cliff is grandfathered-only, neither is the primary path.
+					const gate = holeGated
+						? (() => {
+								const scan = scanCoverage(branch);
+								return splitCoverageRegions(scan.holes, scan.tipOrd);
+							})()
+						: undefined;
+					const gatedNote = !gate
+						? ""
+						: gate.interior.length > 0
+							? `; ${(rawPool - promotable.tokens).toLocaleString()} tok of the raw buffer sits behind an unresolved coverage hole and drains when the region is covered — automatic dispatch, retry, or cliff`
+							: gate.tail
+								? `; ${(rawPool - promotable.tokens).toLocaleString()} tok of the raw buffer sits behind the unobserved tail and drains when the tail is observed or at the next cliff`
+								: `; ${(rawPool - promotable.tokens).toLocaleString()} tok of the raw buffer sits behind a marker that contributes no coverage (legacy/grandfathered shape — no coverage-gated drain exists for it)`;
 					ctx.ui.notify(
 						`om: nothing to consolidate (promotable ${promotable.tokens.toLocaleString()} tok <= target ${runtime.config.poolTargetTokens.toLocaleString()} tok${gatedNote})`,
 						"info",

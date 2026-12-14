@@ -77,6 +77,36 @@ export type CoverageScan = {
 	endOrdByCoversId: Map<string, number>;
 };
 
+/**
+ * The tail/interior split of one scan's holes (display classification — the split consumers
+ * agree on, task 74c136eb): the TAIL is the hole touching the branch tip (`toOrd === tipOrd`) —
+ * the open end that grows every turn and that the tip lanes cover once thresholds are met, so
+ * it is normal state. INTERIOR holes (`toOrd < tipOrd`) are the issue-in-the-making: the
+ * watermark cannot pass them, promotable observations pool behind them, and they block legal
+ * compaction cuts.
+ *
+ * Classification reads `holes`, NOT `dispatchable`: an in-flight run has committed nothing, so
+ * a hole it fully claims is still genuinely unobserved and still renders (the claim itself is
+ * shown by the observers/batch-in-flight lines). Holes are disjoint and ascending, so at most
+ * one touches the tip — and it can only be the last one.
+ */
+export type SplitCoverageRegions = {
+	/** The unobserved tail (undefined when the tip is covered or no hole touches it). */
+	tail?: CoverageInterval;
+	/** Interior holes, ascending (every hole not touching the tip). */
+	interior: CoverageInterval[];
+};
+
+/** The pure tail/interior classification over one scan's `holes` and `tipOrd`. */
+export function splitCoverageRegions(holes: CoverageInterval[], tipOrd: number): SplitCoverageRegions {
+	const last = holes[holes.length - 1];
+	const isTail = last !== undefined && last.toOrd === tipOrd;
+	return {
+		tail: isTail ? last : undefined,
+		interior: isTail ? holes.slice(0, -1) : [...holes],
+	};
+}
+
 export type InFlightInterval = {
 	/** First source entry id of the claimed region. */
 	fromId: string;

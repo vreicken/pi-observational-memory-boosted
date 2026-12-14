@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { scanCoverage, type Entry } from "../ledger/index.js";
+import { scanCoverage, type CoverageScan, type Entry } from "../ledger/index.js";
 import type { Runtime } from "../runtime.js";
 import { dispatchRegions, type DispatchRegion } from "../hooks/observer-trigger.js";
 import { estimateStringTokens } from "../tokens.js";
@@ -74,8 +74,7 @@ type RetryRegion = {
  * terminal chain's latest outcome passes the eligibility filter. Pure; reads the branch,
  * writes nothing.
  */
-function selectRetryRegions(branch: Entry[], includeEmpty: boolean): RetryRegion[] {
-	const scan = scanCoverage(branch);
+function selectRetryRegions(branch: Entry[], scan: CoverageScan, includeEmpty: boolean): RetryRegion[] {
 	const regions: RetryRegion[] = [];
 	for (const gap of scan.gaps) {
 		if (gap.pending.outcome === "empty" && !includeEmpty) continue;
@@ -108,7 +107,8 @@ function selectRetryRegions(branch: Entry[], includeEmpty: boolean): RetryRegion
  */
 export function evaluateRetryObs(pi: ExtensionAPI, runtime: Runtime, ctx: RetryObsCtx, options: RetryObsOptions): void {
 	const branch = ctx.sessionManager.getBranch();
-	const selected = selectRetryRegions(branch, options.includeEmpty);
+	const scan = scanCoverage(branch);
+	const selected = selectRetryRegions(branch, scan, options.includeEmpty);
 
 	if (options.targetId !== undefined) {
 		const target = selected.find((region) => region.endId === options.targetId);
@@ -125,7 +125,17 @@ export function evaluateRetryObs(pi: ExtensionAPI, runtime: Runtime, ctx: RetryO
 
 	if (selected.length === 0) {
 		if (ctx.hasUI) {
-			ctx.ui?.notify("om: nothing to retry — no terminal-gap region with a failed pending chain", "info");
+			// The owner's real-case nicety (task 74c136eb): a healthy unobserved tail or an interior
+			// hole pending automatic dispatch is NOT retry-obs's business — say so, and name the
+			// automatic dispatch as the path that covers those regions (retry-obs targets only
+			// terminal-gap regions).
+			const pending = scan.dispatchable.length;
+			ctx.ui?.notify(
+				pending === 0
+					? "om: nothing to retry — no terminal-gap region with a failed pending chain"
+					: `om: nothing to retry — no terminal-gap region with a failed pending chain; ${pending} uncovered region${pending === 1 ? "" : "s"} pending are the automatic dispatch's targets`,
+				"info",
+			);
 		}
 		return;
 	}

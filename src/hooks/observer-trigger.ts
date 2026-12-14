@@ -14,6 +14,7 @@ import {
 	promotableObservations,
 	rawTokensAfterIndex,
 	scanCoverage,
+	splitCoverageRegions,
 	serializeSourceAddressedBranchEntries,
 	OM_COST,
 	OM_OBSERVATIONS_PENDING,
@@ -329,10 +330,22 @@ export function checkDrainStall(runtime: Runtime, ctx: TriggerCtx): void {
 	if (stalled && idle) {
 		if (!runtime.drainStallNotified) {
 			runtime.drainStallNotified = true;
+			// Gate classification via the shared helper (task 74c136eb AC 11): an interior hole is
+			// actionable (/om:retry-obs can re-observe it); the unobserved TAIL is not — it is the
+			// normal open end, covered automatically, so the hole clause and the retry hint drop.
+			// No hole at all (legacy/grandfathered markers that contribute no coverage) is neither —
+			// named honestly, no retry hint (there is nothing to re-observe).
+			const scan = scanCoverage(branch);
+			const split = splitCoverageRegions(scan.holes, scan.tipOrd);
+			const gate =
+				split.interior.length > 0
+					? "(a coverage hole gates the drain); /om:status lists the gaps, /om:retry-obs can re-observe one"
+					: split.tail
+						? "(the unobserved tail gates the drain — the tail is covered automatically at the next settled turn)"
+						: "(a marker that contributes no coverage gates the drain — no coverage-gated drain exists for it)";
 			ctx.ui.notify(
 				`om: drain stalled — the observation pool (${pool.toLocaleString()} tok) exceeds the consolidation threshold ` +
-					`but only ${promotable.toLocaleString()} tok is promotable (a coverage hole gates the drain); ` +
-					"/om:status lists the gaps, /om:retry-obs can re-observe one",
+					`but only ${promotable.toLocaleString()} tok is promotable ${gate}`,
 				"warning",
 			);
 		}

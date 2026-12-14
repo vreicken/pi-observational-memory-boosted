@@ -227,6 +227,36 @@ describe("/om:retry-obs — target selection", () => {
 
 		expect(spawnWorker).not.toHaveBeenCalled();
 	});
+
+	it("the no-qualifying-gaps notify names the automatic dispatch's targets when uncovered regions are pending (task 74c136eb AC 7)", async () => {
+		// Unit 1 recorded, unit 2 fresh: no terminal-gap region exists (nothing to retry) but
+		// the fresh tail is the automatic dispatch's target — say so instead of leaving the
+		// plain message to read like a failure.
+		const branch: TestEntry[] = [
+			...unitEntries(1),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t-1" }),
+			...unitEntries(2),
+		];
+		const env = makeEnv({ branch });
+		expect(env.appended).toEqual([]);
+		expect(spawnWorker).not.toHaveBeenCalled();
+		expect(env.notifications).toHaveLength(1);
+		expect(env.notifications[0].message).toBe(
+			"om: nothing to retry — no terminal-gap region with a failed pending chain; 1 uncovered region pending are the automatic dispatch's targets",
+		);
+	});
+
+	it("keeps the plain notify when nothing is pending at all (N = 0)", async () => {
+		const branch: TestEntry[] = [
+			...unitEntries(1),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t-1" }),
+			...unitEntries(2),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t-2" }),
+		];
+		const env = makeEnv({ branch });
+		expect(env.notifications).toHaveLength(1);
+		expect(env.notifications[0].message).toBe("om: nothing to retry — no terminal-gap region with a failed pending chain");
+	});
 });
 
 describe("/om:retry-obs — the slice is the unit's own entries (AC 4/AC 10)", () => {

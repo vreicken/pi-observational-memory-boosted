@@ -654,7 +654,7 @@ describe("registerStatusCommand — engagement floor display", () => {
 		// below the 20k absolute.
 		expect(report).toContain("verbatim tail: 12,800 tok / imminence margin: 10,000 tok (resolved)");
 	});
-	it("shows the positional dispatch state once engaged (floor 0 — the legacy token countdown is dead)", async () => {
+	it("shows the unobserved-tail line once engaged (floor 0 — the legacy token countdown is dead; task 74c136eb)", async () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
 		runtime.enabled = true;
@@ -674,7 +674,200 @@ describe("registerStatusCommand — engagement floor display", () => {
 		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
 
 		const report = notifications[0].message;
-		expect(report).toContain("next observer: positional dispatch — 1 uncovered region pending (fires at the next settled turn)");
+		// The lone hole touches the tip → the non-alarming tail line (AC 1); no "hole" wording.
+		expect(report).toContain("next observer: unobserved tail — ~10,030 tok (fires at the next settled turn)");
+		expect(report).not.toContain("coverage hole");
+	});
+
+	it("renders interior + tail holes as separate lines (task 74c136eb AC 2)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.observeFromTokens = 0;
+		registerStatusCommand(pi, runtime);
+		// Unit 2 covered → unit 1 is an interior hole (toOrd < tipOrd), unit 3 is the tail.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000), { timestamp: "2026-05-02T10:00:00.000Z" }),
+			toolResultMessage("t1", "ok", { timestamp: "2026-05-02T10:00:01.000Z" }),
+			rawMessage("u2", "x".repeat(40000), { timestamp: "2026-05-02T10:00:02.000Z" }),
+			toolResultMessage("t2", "ok", { timestamp: "2026-05-02T10:00:03.000Z" }),
+			rawMessage("u3", "x".repeat(40000), { timestamp: "2026-05-02T10:00:04.000Z" }),
+			toolResultMessage("t3", "ok", { timestamp: "2026-05-02T10:00:05.000Z" }),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("next observer: unobserved tail — ~10,030 tok (fires at the next settled turn)");
+		expect(report).toContain(
+			"coverage hole: 2026-05-02T10:00:00.000Z to 2026-05-02T10:00:01.000Z (~10,030 tok) — not yet observed; gates the drain (the hunter re-attempts oldest-first)",
+		);
+	});
+
+	it("renders interior holes only when the tip is covered — with the interior-dispatch next-observer line", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.observeFromTokens = 0;
+		registerStatusCommand(pi, runtime);
+		// Units 2–3 covered → the only hole is unit 1; the tip is covered (no tail).
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000), { timestamp: "2026-05-02T10:00:00.000Z" }),
+			toolResultMessage("t1", "ok", { timestamp: "2026-05-02T10:00:01.000Z" }),
+			rawMessage("u2", "x".repeat(40000)),
+			toolResultMessage("t2", "ok"),
+			rawMessage("u3", "x".repeat(40000)),
+			toolResultMessage("t3", "ok"),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+			observationsRecordedEntry("om-3", { observations: [observation("2026-05-02T10:00:03")], coversUpToId: "t3" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("next observer: interior coverage hole dispatch — the hunter re-attempts oldest-first (fires at the next settled turn)");
+		expect(report).toContain(
+			"coverage hole: 2026-05-02T10:00:00.000Z to 2026-05-02T10:00:01.000Z (~10,030 tok) — not yet observed; gates the drain (the hunter re-attempts oldest-first)",
+		);
+		expect(report).not.toContain("unobserved tail");
+	});
+
+	it("renders the coverage-current line on a fully covered engaged branch (the 0-pending wording is dead)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.observeFromTokens = 0;
+		registerStatusCommand(pi, runtime);
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000)),
+			toolResultMessage("t1", "ok"),
+			rawMessage("u2", "x".repeat(40000)),
+			toolResultMessage("t2", "ok"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t1" }),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("next observer: coverage current (the tail dispatches once new settled material reaches the floor)");
+		expect(report).not.toContain("uncovered region");
+		expect(report).not.toContain("unobserved tail");
+		expect(report).not.toContain("coverage hole");
+	});
+
+	it("keeps the engagement countdown on the clock line while disengaged and renders no tail line, but still renders interior holes", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		// DEFAULTS floor (68k); ~20k raw tokens sit below it → clock disengaged.
+		registerStatusCommand(pi, runtime);
+		// Unit 2 covered → unit 1 is an interior hole; unit... nothing else — 2 units, the tip
+		// is covered, so the ONLY hole is interior.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(20000), { timestamp: "2026-05-02T10:00:00.000Z" }),
+			toolResultMessage("t1", "ok", { timestamp: "2026-05-02T10:00:01.000Z" }),
+			rawMessage("u2", "x".repeat(20000)),
+			toolResultMessage("t2", "ok"),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("next observer: clock disengaged — engages at 68,000 tok (57,998 to go)");
+		expect(report).not.toContain("unobserved tail");
+		expect(report).toContain(
+			"coverage hole: 2026-05-02T10:00:00.000Z to 2026-05-02T10:00:01.000Z (~5,030 tok) — not yet observed; gates the drain (the hunter re-attempts oldest-first)",
+		);
+	});
+
+	it("appends the (observer in flight) suffix when the tail is fully claimed by an in-flight run", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.observeFromTokens = 0;
+		registerStatusCommand(pi, runtime);
+		// Unit 1 covered → the tail is units 2–3; a live run claims exactly that span, so the
+		// hole renders with its claim suffix (classification reads holes — an in-flight run has
+		// committed nothing).
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000)),
+			toolResultMessage("t1", "ok"),
+			rawMessage("u2", "x".repeat(40000)),
+			toolResultMessage("t2", "ok"),
+			rawMessage("u3", "x".repeat(40000)),
+			toolResultMessage("t3", "ok"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t1" }),
+		];
+		runtime.observersInFlight.set("obs-1", {
+			controller: new AbortController(),
+			intervals: [{ fromId: "u2", toId: "t3" }],
+			tier: "primary",
+		});
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		expect(notifications[0].message).toContain(
+			"next observer: unobserved tail — ~20,060 tok (fires at the next settled turn) (observer in flight)",
+		);
+	});
+
+	it("names the no-coverage gate on the pool line when the blocked mass sits behind a legacy marker (no hole at all)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		registerStatusCommand(pi, runtime);
+		// Both units covered (no holes anywhere) + a legacy marker at a NON-unit end: its mass
+		// sits in the pool but attributes no coverage origin — the honest note replaces the
+		// hole/tail promises (task 74c136eb's zero-hole edge).
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000)),
+			toolResultMessage("t1", "ok"),
+			rawMessage("u2", "x".repeat(40000)),
+			toolResultMessage("t2", "ok"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t1" }),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+			observationsRecordedEntry("om-legacy", { observations: [observation("2026-05-02T10:00:03", { tokenCount: 100 })], coversUpToId: "u2" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("waits behind a marker that contributes no coverage (legacy/grandfathered shape — no coverage-gated drain exists for it)");
+		expect(report).not.toContain("waits behind the unobserved tail");
+		expect(report).not.toContain("waits behind an interior coverage hole");
 	});
 
 	it("reports in-flight batch composition: unit range per batch, runs still counted individually (task 59dcd1f8 AC 13)", async () => {

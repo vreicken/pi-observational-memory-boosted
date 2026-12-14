@@ -682,7 +682,12 @@ describe("consumer wiring — displays and /om:consolidate (T4 scope)", () => {
 
 		const report = notifications[0].message;
 		expect(report).toContain("pool: 114 tok");
-		expect(report).toContain("promotable: 14 tok — 100 tok waits behind an unresolved coverage hole");
+		// Interior-gated pool note (task 74c136eb AC 6): unit 6's under-cap chain is an interior
+		// hole (unit 8's fresh tail is NOT the gate — holes are disjoint ascending), so the note
+		// names automatic dispatch as the primary drain path.
+		expect(report).toContain(
+			"promotable: 14 tok — 100 tok waits behind an interior coverage hole (drains when the region is covered — automatic dispatch, retry, or cliff)",
+		);
 	});
 
 	it("/om:status shows no promotable split on a hole-free chain", async () => {

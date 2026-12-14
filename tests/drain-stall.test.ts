@@ -99,6 +99,64 @@ describe("AC 10 signature (a) — the drain-stall toast on the deterministic sta
 		expect(stalls[0].level).toBe("warning");
 		expect(stalls[0].message).toContain("18,000 tok");
 		expect(stalls[0].message).toContain("0 tok is promotable");
+		// Interior-gated (task 74c136eb AC 11): unit 1's under-cap chain is an interior hole
+		// (toOrd < tipOrd — units 2–4 are covered), so the hole clause AND the retry hint stay.
+		expect(stalls[0].message).toContain("a coverage hole gates the drain");
+		expect(stalls[0].message).toContain("/om:retry-obs can re-observe one");
+	});
+
+	/**
+	 * The TAIL-gated stall (task 74c136eb AC 11): every hole touches the tip, so the blocked
+		 * mass cannot be interior-hole-gated. The non-promotable mass here attributes to a LEGACY
+		 * marker at a non-unit end (contributes no coverage — the watermark stops only at the
+		 * tail), while the real markers' small observation is promotable.
+	 */
+	function tailGatedBranch(): TestEntry[] {
+		return [
+			rawMessage("u1", body),
+			toolResultMessage("t1", "out"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t1" }),
+			// Legacy shape: "u2" is a user opener, not a unit end — contributes no coverage, but
+			// its observation sits in the pool (first-valid-record-wins attribution, endOrd ∞).
+			observationsRecordedEntry("om-legacy", { observations: [observation("2026-05-02T10:00:02", { tokenCount: 20_000 })], coversUpToId: "u2" }),
+			rawMessage("u2", body),
+			toolResultMessage("t2", "out"),
+		];
+	}
+
+	it("a tail-gated stall states the tail is covered automatically and drops the hole clause and the retry hint", () => {
+		const branch = tailGatedBranch();
+		const { runtime, ctx, notifications } = makeCtx(branch);
+		checkDrainStall(runtime, ctx as never);
+
+		const stalls = notifications.filter((n) => n.message.includes("drain stalled"));
+		expect(stalls).toHaveLength(1);
+		expect(stalls[0].message).toContain("20,010 tok");
+		expect(stalls[0].message).toContain("10 tok is promotable");
+		expect(stalls[0].message).toContain("the unobserved tail gates the drain — the tail is covered automatically at the next settled turn");
+		expect(stalls[0].message).not.toContain("a coverage hole gates the drain");
+		expect(stalls[0].message).not.toContain("retry-obs");
+	});
+
+	it("a stall gated by NO hole at all (legacy markers only) names the no-coverage gate honestly", () => {
+		// Both units covered by real markers (no holes anywhere) + a legacy marker carrying the
+		// mass: nothing is interior or tail-gated, so neither promise would be honest.
+		const branch: TestEntry[] = [
+			rawMessage("u1", body),
+			toolResultMessage("t1", "out"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t1" }),
+			rawMessage("u2", body),
+			toolResultMessage("t2", "out"),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+			observationsRecordedEntry("om-legacy", { observations: [observation("2026-05-02T10:00:03", { tokenCount: 20_000 })], coversUpToId: "u2" }),
+		];
+		const { runtime, ctx, notifications } = makeCtx(branch);
+		checkDrainStall(runtime, ctx as never);
+
+		const stalls = notifications.filter((n) => n.message.includes("drain stalled"));
+		expect(stalls).toHaveLength(1);
+		expect(stalls[0].message).toContain("a marker that contributes no coverage gates the drain");
+		expect(stalls[0].message).not.toContain("retry-obs");
 	});
 
 	it("does not fire when the consolidator is running or observers are in flight (not idle)", () => {
