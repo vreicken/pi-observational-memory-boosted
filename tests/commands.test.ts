@@ -870,6 +870,110 @@ describe("registerStatusCommand — engagement floor display", () => {
 		expect(report).not.toContain("waits behind an interior coverage hole");
 	});
 
+	it("names the unobserved tail on the pool line when the tail is the drain gate (task 74c136eb AC 6)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		registerStatusCommand(pi, runtime);
+		// Unit 1 covered, unit 2 FRESH → the only hole is the tail (it touches the tip). The
+		// blocked mass is a legacy marker at a non-unit end (the fresh tail carries no marker of
+		// its own, so its span contributes no observation mass): the gate is the TAIL, and the
+		// note must promise the automatic path, not a hole.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000)),
+			toolResultMessage("t1", "ok"),
+			observationsRecordedEntry("om-1", { observations: [observation("2026-05-02T10:00:01")], coversUpToId: "t1" }),
+			rawMessage("u2", "x".repeat(40000)),
+			toolResultMessage("t2", "ok"),
+			observationsRecordedEntry("om-legacy", { observations: [observation("2026-05-02T10:00:03", { tokenCount: 100 })], coversUpToId: "u2" }),
+		];
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("waits behind the unobserved tail (drains when the tail is observed or at the next cliff)");
+		expect(report).not.toContain("waits behind an interior coverage hole");
+		expect(report).not.toContain("marker that contributes no coverage");
+	});
+
+	it("collapses more than three interior holes into one summary line (task 74c136eb AC 2)", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.observeFromTokens = 0;
+		registerStatusCommand(pi, runtime);
+		// Covered and uncovered units alternate: units 1/3/5/7 carry NON-terminal pending chains
+		// (under the caps) and sit apart from each other once units 2/4/6/8's markers tile the
+		// coverage between them → FOUR interior holes; unit 8 covers the tip, so no tail exists.
+		const branch: TestEntry[] = [];
+		for (let i = 1; i <= 8; i++) {
+			branch.push(rawMessage(`u${i}`, "x".repeat(40000)));
+			branch.push(toolResultMessage(`t${i}`, "ok"));
+			if (i % 2 === 1) {
+				branch.push(
+					observationsPendingEntry(`pending-${i}`, { coversUpToId: `t${i}`, outcome: "failed", primaryAttempts: 1, fallbackAttempts: 0 }),
+				);
+			} else {
+				branch.push(observationsRecordedEntry(`om-${i}`, { observations: [observation(`2026-05-02T10:00:0${i}`)], coversUpToId: `t${i}` }));
+			}
+		}
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("coverage holes: 4 interior regions");
+		expect(report).toContain("tok total) — not yet observed; gating the drain (the hunter re-attempts oldest-first)");
+		// The per-region form is the ≤3 shape; the summary replaces it, never accompanies it.
+		expect(report).not.toContain("coverage hole: ");
+		expect(report).not.toContain("unobserved tail");
+	});
+
+	it("appends the (observer in flight) suffix to a fully claimed INTERIOR hole line, leaving an unclaimed tail bare", async () => {
+		const { pi, commands } = makePi();
+		const runtime = new Runtime();
+		runtime.enabled = true;
+		runtime.configLoaded = true;
+		runtime.config.observeFromTokens = 0;
+		registerStatusCommand(pi, runtime);
+		// Unit 2 covered → interior hole = unit 1, tail = unit 3; a live run claims ONLY unit 1.
+		const branch: TestEntry[] = [
+			rawMessage("u1", "x".repeat(40000), { timestamp: "2026-05-02T10:00:00.000Z" }),
+			toolResultMessage("t1", "ok", { timestamp: "2026-05-02T10:00:01.000Z" }),
+			rawMessage("u2", "x".repeat(40000)),
+			toolResultMessage("t2", "ok"),
+			rawMessage("u3", "x".repeat(40000)),
+			toolResultMessage("t3", "ok"),
+			observationsRecordedEntry("om-2", { observations: [observation("2026-05-02T10:00:02")], coversUpToId: "t2" }),
+		];
+		runtime.observersInFlight.set("obs-1", {
+			controller: new AbortController(),
+			intervals: [{ fromId: "u1", toId: "t1" }],
+			tier: "primary",
+		});
+		const { ctx, notifications } = makeCtx({
+			sessionManager: { getBranch: () => branch, getEntries: () => [], getSessionId: () => "sess-1" },
+			getContextUsage: () => undefined,
+		});
+
+		await commandHandler(commands, "om:status").handler("", ctx as unknown as ExtensionCommandContext);
+
+		const report = notifications[0].message;
+		expect(report).toContain("gates the drain (the hunter re-attempts oldest-first) (observer in flight)");
+		// The tail is UNclaimed by that run — its line carries no suffix.
+		expect(report).toContain("next observer: unobserved tail — ~10,030 tok (fires at the next settled turn)");
+		expect(report).not.toContain("unobserved tail — ~10,030 tok (fires at the next settled turn) (observer in flight)");
+	});
+
 	it("reports in-flight batch composition: unit range per batch, runs still counted individually (task 59dcd1f8 AC 13)", async () => {
 		const { pi, commands } = makePi();
 		const runtime = new Runtime();
