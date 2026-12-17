@@ -352,8 +352,8 @@ describe("scanProviderCandidates", () => {
 
 	it("excludes om's own package by name (the whitelist self-reload footgun)", async () => {
 		prepare();
-		const pkgRoot = join(cwd, "packages", "observational-memory");
-		makePackage(pkgRoot, "observational-memory");
+		const pkgRoot = join(cwd, "packages", "pi-observational-memory-boosted");
+		makePackage(pkgRoot, "pi-observational-memory-boosted");
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [{ source: pkgRoot.split(sep).join("/") }] }));
 		const candidates = await scanProviderCandidates(cwd, agentDir);
 		expect(candidates).toHaveLength(0);

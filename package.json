@@ -1,6 +1,9 @@
 {
-  "name": "observational-memory",
+  "name": "pi-observational-memory-boosted",
   "version": "0.1.0",
+  "keywords": [
+    "pi-package"
+  ],
   "description": "Observational memory for pi — tiered, subprocess-backed memory: parallel observers feed a branch-local ledger buffer; a consolidator (Phase B) promotes the oldest observations into durable .memory/ topic files.",
   "type": "module",
   "license": "MIT",

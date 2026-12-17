@@ -24,6 +24,7 @@ import { registerConsolidatorTrigger } from "./hooks/consolidator-trigger.js";
 import { registerEvictionFlush } from "./hooks/eviction-flush.js";
 import { registerObserverTrigger } from "./hooks/observer-trigger.js";
 import { OM_ENABLED, type Entry } from "./ledger/index.js";
+import { assertCompatibleEngine } from "./engine-version.js";
 import { registerTranscriptStyling } from "./ui/transcript-style.js";
 import { ensureSessionMemory } from "./memory/session.js";
 import { Runtime } from "./runtime.js";
@@ -39,6 +40,7 @@ function readGateFromLedger(branch: Entry[]): boolean | undefined {
 }
 
 export default function observationalMemory(pi: ExtensionAPI): void {
+	assertCompatibleEngine();
 	const runtime = new Runtime();
 
 	// Display-only transcript styling: one marker-gated markdown transformer (summary/custom

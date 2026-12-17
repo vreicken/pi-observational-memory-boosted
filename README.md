@@ -1,8 +1,17 @@
-# observational-memory
+# observational-memory-boosted
 
-Original system created by @amosblomqvist (Eero Alvar)
+Original system created by @amosblomqvist (Eero Alvar); maintained as a fork by @vreicken.
+
+![pi engine](https://img.shields.io/badge/pi-%3E%3D%201.6.0-1f6feb?style=flat&label=engine)
+![type-verified](https://img.shields.io/badge/type--verified-1.6.0%E2%80%931.10.0-2ea44f?style=flat&label=pi)
+![run-verified](https://img.shields.io/badge/run--verified-1.8.0%20%C2%B7%201.9.1-2ea44f?style=flat&label=pi)
+![license](https://img.shields.io/badge/license-MIT-blue?style=flat)
 
 Tiered, subprocess-backed memory for pi.
+
+## Compatibility
+
+The extension refuses to load under pi versions outside its verified band — `pi < 1.6.0` lacks the markdown-transformer and package-metadata APIs this fork uses, and `pi >= 2.0.0` is untested. It fails at load with a clear message instead of crashing mid-session. Version-band claims are typecheck-verified against the real `@earendil-works/*` packages of each release; runtime-verified releases are marked in the badges above.
 
 Parallel **observers** distill raw conversation chunks into atomic observations committed to the master's branch-local **ledger** (so memory stays correct under `/tree`); a deterministic, model-free **compaction** renders that buffer verbatim into the compaction block. A **consolidator** promotes the oldest observations into durable `.memory/<sessionId>/` topic files, bounding the buffer and giving each session its own durable, `grep`-able long-term memory (a fork seeds its memory from its parent).
 

@@ -68,9 +68,9 @@ function ownPackageName(): string {
 	if (ownPackageNameCache === undefined) {
 		try {
 			const parsed = JSON.parse(readFileSync(join(OWN_PACKAGE_ROOT, "package.json"), "utf-8")) as { name?: unknown };
-			ownPackageNameCache = typeof parsed.name === "string" ? parsed.name : "observational-memory";
+			ownPackageNameCache = typeof parsed.name === "string" ? parsed.name : "pi-observational-memory-boosted";
 		} catch {
-			ownPackageNameCache = "observational-memory";
+			ownPackageNameCache = "pi-observational-memory-boosted";
 		}
 	}
 	return ownPackageNameCache;
